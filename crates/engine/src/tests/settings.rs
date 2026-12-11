@@ -384,11 +384,8 @@ fn cache_budgets_are_applied() {
 fn the_low_end_preset_sets_a_fixed_set_and_keeps_unrelated_settings() {
     let mut s = Session::default();
     s.sys_memory = Some(crate::sysinfo::SysMemory { total: 8 << 30, available: 4 << 30 });
-    s.execute(
-        "prefs.set",
-        json!({"values": {"previews.fastPreviews": false, "general.undoLevels": 48, "appearance.uiScale": 120, "disk.diskCacheMaxGb": 40}}),
-    )
-    .unwrap();
+    s.execute("prefs.set", json!({"values": {"previews.fastPreviews": false, "general.undoLevels": 48, "appearance.uiScale": 120, "disk.diskCacheMaxGb": 40}}))
+        .unwrap();
     let out = s.execute("prefs.preset", json!({"name": "lowEnd"})).unwrap();
     assert_eq!(out["preset"], "lowEnd");
     assert_eq!(s.prefs.memory.ram_reserved_gb, 3, "3 GB of an 8 GB machine left to the system");

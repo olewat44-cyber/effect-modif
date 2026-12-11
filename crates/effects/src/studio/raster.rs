@@ -388,7 +388,11 @@ fn raster(
                     depth[di] = iw as f32;
                     let wp = |k: usize| {
                         // Perspective-correct attributes (orthographic weights are already affine).
-                        if camera.ortho { b0 * vs[0].p[k] + b1 * vs[1].p[k] + b2 * vs[2].p[k] } else { (b0 * vs[0].p[k] * inv_w[0] + b1 * vs[1].p[k] * inv_w[1] + b2 * vs[2].p[k] * inv_w[2]) / iw }
+                        if camera.ortho {
+                            b0 * vs[0].p[k] + b1 * vs[1].p[k] + b2 * vs[2].p[k]
+                        } else {
+                            (b0 * vs[0].p[k] * inv_w[0] + b1 * vs[1].p[k] * inv_w[1] + b2 * vs[2].p[k] * inv_w[2]) / iw
+                        }
                     };
                     let wn = |k: usize| {
                         if camera.ortho {

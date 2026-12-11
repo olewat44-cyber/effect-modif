@@ -11,7 +11,7 @@ use effectcraft_project::build::Ids;
 use effectcraft_project::{ItemId, LayerId, Node, PropGroup, Uid};
 use serde_json::{Value, json};
 
-use super::{CommandSpec, bad, b_p, f_p, layer_mut, layer_p, merge_p, str_p};
+use super::{CommandSpec, b_p, bad, f_p, layer_mut, layer_p, merge_p, str_p};
 use crate::{EngineError, Result, Session, cmd};
 
 fn is_studio(g: &PropGroup) -> bool {
@@ -49,11 +49,17 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
     let (cid, lid) = layer_p(s, p, CMD)?;
     let size = effect_bounds(s, cid, lid)?;
     let shape = match str_p(p, "shape") {
-        Some(name) => mesh::Kind::from_name(name).ok_or_else(|| bad(CMD, format!("unknown shape `{name}` (Cube | Sphere | Plane | Cylinder | Cone | Torus)")))?,
+        Some(name) => {
+            mesh::Kind::from_name(name).ok_or_else(|| bad(CMD, format!("unknown shape `{name}` (Cube | Sphere | Plane | Cylinder | Cone | Torus)")))?
+        }
         None => mesh::Kind::Cube,
     };
     let position = pt3(p.get("position")).unwrap_or([size[0] * 0.5, size[1] * 0.5, 0.0]);
-    let base = p.get("baseColor").and_then(|v| v.as_array()).and_then(|a| Some([a.first()?.as_f64()?, a.get(1)?.as_f64()?, a.get(2)?.as_f64()?])).unwrap_or([0.8, 0.8, 0.8]);
+    let base = p
+        .get("baseColor")
+        .and_then(|v| v.as_array())
+        .and_then(|a| Some([a.first()?.as_f64()?, a.get(1)?.as_f64()?, a.get(2)?.as_f64()?]))
+        .unwrap_or([0.8, 0.8, 0.8]);
     let empty = b_p(p, "emptyScene").unwrap_or(false);
     let out = s.edit("Add 3D Studio", merge_p(p), |proj, st| {
         let mut next = proj.next_id;
@@ -108,11 +114,7 @@ fn add_object(s: &mut Session, p: &Value) -> Result<Value> {
         let mut ids = Ids(&mut next);
         let n = sc.groups().filter(|g| g.match_id == scene::OBJECT).count();
         let name = name.unwrap_or_else(|| format!("{} {}", kind.label(), n + 1));
-        let material = if material == 0 {
-            sc.groups().find(|g| g.match_id == scene::MATERIAL).map(|g| g.uid).unwrap_or(0)
-        } else {
-            material
-        };
+        let material = if material == 0 { sc.groups().find(|g| g.match_id == scene::MATERIAL).map(|g| g.uid).unwrap_or(0) } else { material };
         let obj = scene::object_group(&mut ids, &name, kind, position, material);
         let uid = obj.uid;
         sc.children.push(obj.into());
@@ -233,13 +235,20 @@ fn set_object(s: &mut Session, p: &Value) -> Result<Value> {
     push("shape", shape.map(|k| KV::Enum(k.index())));
     let name = str_p(p, "name").map(str::to_string);
     if set.is_empty() && name.is_none() {
-        return Err(bad(CMD, "nothing to set (name, visible, shape, position, rotation, scale, size, radius, tube, height, segments, rings, parent, material)"));
+        return Err(bad(
+            CMD,
+            "nothing to set (name, visible, shape, position, rotation, scale, size, radius, tube, height, segments, rings, parent, material)",
+        ));
     }
     s.edit("Edit 3D Object", merge_p(p), |proj, st| {
         let l = layer_mut(proj, cid, lid)?;
         let fx = l.props.find_group_mut(fx_uid).ok_or_else(|| bad(CMD, "the 3D Studio effect is gone"))?;
         let sc = fx.sub_mut(scene::SCENE).ok_or_else(|| bad(CMD, "the scene is gone"))?;
-        let g = sc.children.iter_mut().find(|c| c.uid() == key && c.match_id() == scene::OBJECT).and_then(Node::as_group_mut)
+        let g = sc
+            .children
+            .iter_mut()
+            .find(|c| c.uid() == key && c.match_id() == scene::OBJECT)
+            .and_then(Node::as_group_mut)
             .ok_or_else(|| bad(CMD, format!("no 3D object {key}")))?;
         if let Some(n) = &name {
             g.name = n.clone();
@@ -391,12 +400,7 @@ fn set_scene(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(bg) = background {
         set.push(("background", KV::Enum(bg as u32)));
     }
-    for (k, m) in [
-        ("ambient", "ambient"),
-        ("lightIntensity", "lightIntensity"),
-        ("lightAzimuth", "lightAzimuth"),
-        ("lightElevation", "lightElevation"),
-    ] {
+    for (k, m) in [("ambient", "ambient"), ("lightIntensity", "lightIntensity"), ("lightAzimuth", "lightAzimuth"), ("lightElevation", "lightElevation")] {
         if let Some(v) = f_p(p, k) {
             set.push((m, KV::Scalar(v)));
         }
@@ -601,15 +605,7 @@ pub fn specs() -> Vec<CommandSpec> {
             super::has_comp,
             add_object
         ),
-        cmd!(
-            "studio.removeObjects",
-            "Delete 3D Objects",
-            [],
-            None,
-            "{layer?, effect?: uid, object?: uid, objects?: [uid…]}",
-            super::has_comp,
-            remove_objects
-        ),
+        cmd!("studio.removeObjects", "Delete 3D Objects", [], None, "{layer?, effect?: uid, object?: uid, objects?: [uid…]}", super::has_comp, remove_objects),
         cmd!(
             "studio.duplicateObjects",
             "Duplicate 3D Objects",
@@ -628,15 +624,7 @@ pub fn specs() -> Vec<CommandSpec> {
             super::has_comp,
             set_object
         ),
-        cmd!(
-            "studio.addMaterial",
-            "Add 3D Material",
-            [],
-            None,
-            "{layer?, effect?: uid, name?, baseColor?: [r, g, b] (0.8)}",
-            super::has_comp,
-            add_material
-        ),
+        cmd!("studio.addMaterial", "Add 3D Material", [], None, "{layer?, effect?: uid, name?, baseColor?: [r, g, b] (0.8)}", super::has_comp, add_material),
         cmd!(
             "studio.setMaterial",
             "Edit 3D Material",
@@ -646,15 +634,7 @@ pub fn specs() -> Vec<CommandSpec> {
             super::has_comp,
             set_material
         ),
-        cmd!(
-            "studio.removeMaterial",
-            "Delete 3D Material",
-            [],
-            None,
-            "{layer?, effect?: uid, material: uid}",
-            super::has_comp,
-            remove_material
-        ),
+        cmd!("studio.removeMaterial", "Delete 3D Material", [], None, "{layer?, effect?: uid, material: uid}", super::has_comp, remove_material),
         cmd!(
             "studio.setScene",
             "3D Studio Scene Settings",

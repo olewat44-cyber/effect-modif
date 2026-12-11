@@ -18,8 +18,8 @@ use effectcraft_keyframe::Value;
 use effectcraft_project::build::Ids;
 use effectcraft_project::{GroupKind, ParamUi, PropGroup, Property};
 
-use super::mesh;
 use super::math::{self, V3};
+use super::mesh;
 use crate::{Params, slider};
 
 /// Match id of the scene group.
@@ -285,8 +285,7 @@ pub fn material_group(ids: &mut Ids, name: &str, base: [f64; 3]) -> PropGroup {
     g.children.push(ids.prop("roughness", "Roughness", Value::Scalar(0.45)).with_ui(slider(0.02, 1.0, 0.02, 1.0, 2)).into());
     g.children.push(ids.prop("opacity", "Opacity", Value::Scalar(100.0)).with_ui(percent_ui()).into());
     g.children.push(ids.prop("emissionColor", "Emission Color", Value::Color([0.0, 0.0, 0.0, 1.0])).with_ui(ParamUi::Color).into());
-    g.children
-        .push(ids.prop("emissionStrength", "Emission Strength", Value::Scalar(0.0)).with_ui(slider(0.0, 20.0, 0.0, 5.0, 2)).into());
+    g.children.push(ids.prop("emissionStrength", "Emission Strength", Value::Scalar(0.0)).with_ui(slider(0.0, 20.0, 0.0, 5.0, 2)).into());
     g
 }
 

@@ -7,10 +7,8 @@ use crate::{CATEGORIES, registry};
 /// Effects whose implementation is known to fall short of the reference behaviour:
 /// `(effect id, what is missing)`. Everything else in the registry is implemented in full as far
 /// as the public behaviour documentation describes it.
-pub const PARTIAL: &[(&str, &str)] = &[(
-    "ec.3d.studio",
-    "CPU rasteriser only (no GPU path yet), and no shadow maps, textures, environment maps or transparency sorting",
-)];
+pub const PARTIAL: &[(&str, &str)] =
+    &[("ec.3d.studio", "CPU rasteriser only (no GPU path yet), and no shadow maps, textures, environment maps or transparency sorting")];
 
 /// Whether Effect Controls shows parameter (or twirl-down group) `param` (spec id path,
 /// `group/param`) of an instance of effect `effect`, given the instance's current values

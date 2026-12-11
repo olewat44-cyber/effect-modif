@@ -13,9 +13,9 @@ use std::hash::{Hash, Hasher};
 use egui::{Color32, Rect, Sense, TextureOptions, pos2, vec2};
 use serde_json::json;
 
+use crate::EffectcraftApp;
 use crate::i18n::tr;
 use crate::theme::Tokens;
-use crate::EffectcraftApp;
 
 /// Shapes offered by Add Object.
 const SHAPES: [&str; 6] = ["Cube", "Sphere", "Plane", "Cylinder", "Cone", "Torus"];
@@ -131,7 +131,11 @@ fn num(v: &serde_json::Value, k: &str, d: f64) -> f64 {
 
 fn arr3(v: Option<&serde_json::Value>) -> [f64; 3] {
     match v.and_then(serde_json::Value::as_array) {
-        Some(a) => [a.first().and_then(serde_json::Value::as_f64).unwrap_or(0.0), a.get(1).and_then(serde_json::Value::as_f64).unwrap_or(0.0), a.get(2).and_then(serde_json::Value::as_f64).unwrap_or(0.0)],
+        Some(a) => [
+            a.first().and_then(serde_json::Value::as_f64).unwrap_or(0.0),
+            a.get(1).and_then(serde_json::Value::as_f64).unwrap_or(0.0),
+            a.get(2).and_then(serde_json::Value::as_f64).unwrap_or(0.0),
+        ],
         None => [0.0; 3],
     }
 }
@@ -143,14 +147,7 @@ fn world_per_pixel(distance: f64, viewport_h: f32) -> f64 {
 }
 
 /// Render (or reuse) the viewport preview. Returns the texture and object ids.
-fn preview(
-    app: &EffectcraftApp,
-    ctx: &egui::Context,
-    st: &StudioState,
-    w: u32,
-    h: u32,
-    aa: u32,
-) -> Option<(egui::TextureHandle, Vec<u32>)> {
+fn preview(app: &EffectcraftApp, ctx: &egui::Context, st: &StudioState, w: u32, h: u32, aa: u32) -> Option<(egui::TextureHandle, Vec<u32>)> {
     let mut hs = DefaultHasher::new();
     app.session.revision.hash(&mut hs);
     st.layer.hash(&mut hs);
@@ -200,31 +197,26 @@ pub fn show(app: &mut EffectcraftApp, ctx: &egui::Context) {
     let mut open = true;
     let t = app.tokens;
     let mut done = false;
-    egui::Window::new(tr("3D Studio"))
-        .open(&mut open)
-        .default_size(vec2(1180.0, 720.0))
-        .min_size(vec2(760.0, 480.0))
-        .resizable(true)
-        .show(ctx, |ui| {
-            done = toolbar(app, ctx, ui, &mut st);
+    egui::Window::new(tr("3D Studio")).open(&mut open).default_size(vec2(1180.0, 720.0)).min_size(vec2(760.0, 480.0)).resizable(true).show(ctx, |ui| {
+        done = toolbar(app, ctx, ui, &mut st);
+        ui.separator();
+        ui.horizontal_top(|ui| {
+            outliner(app, ctx, ui, &t, &mut st);
             ui.separator();
-            ui.horizontal_top(|ui| {
-                outliner(app, ctx, ui, &t, &mut st);
-                ui.separator();
-                let avail = ui.available_size();
-                let right_w = 268.0_f32.min(avail.x * 0.34);
-                let view_w = (avail.x - right_w - 12.0).max(160.0);
-                viewport(app, ctx, ui, &t, &mut st, vec2(view_w, (avail.y - 34.0).max(120.0)));
-                ui.separator();
-                properties(app, ctx, ui, &t, &mut st, right_w);
-            });
+            let avail = ui.available_size();
+            let right_w = 268.0_f32.min(avail.x * 0.34);
+            let view_w = (avail.x - right_w - 12.0).max(160.0);
+            viewport(app, ctx, ui, &t, &mut st, vec2(view_w, (avail.y - 34.0).max(120.0)));
             ui.separator();
-            ui.label(
-                egui::RichText::new(tr("Animation: keyframe Position, Rotation and Scale on the effect's properties in Effect Controls; the Timeline shows them."))
-                    .font(Tokens::ui(11.0))
-                    .color(t.text_dim),
-            );
+            properties(app, ctx, ui, &t, &mut st, right_w);
         });
+        ui.separator();
+        ui.label(
+            egui::RichText::new(tr("Animation: keyframe Position, Rotation and Scale on the effect's properties in Effect Controls; the Timeline shows them."))
+                .font(Tokens::ui(11.0))
+                .color(t.text_dim),
+        );
+    });
     if !open || done {
         ctx.data_mut(|d| d.remove::<StudioState>(state_id()));
         ctx.data_mut(|d| d.remove::<CachedPreview>(preview_id()));
@@ -238,38 +230,28 @@ pub fn show(app: &mut EffectcraftApp, ctx: &egui::Context) {
 fn toolbar(app: &mut EffectcraftApp, ctx: &egui::Context, ui: &mut egui::Ui, st: &mut StudioState) -> bool {
     let mut done = false;
     ui.horizontal_wrapped(|ui| {
-        egui::ComboBox::from_id_salt("studio-add-shape")
-            .selected_text(SHAPES[st.shape as usize % SHAPES.len()])
-            .show_ui(ui, |ui| {
-                for (i, name) in SHAPES.iter().enumerate() {
-                    ui.selectable_value(&mut st.shape, i as u32, *name);
-                }
-            });
+        egui::ComboBox::from_id_salt("studio-add-shape").selected_text(SHAPES[st.shape as usize % SHAPES.len()]).show_ui(ui, |ui| {
+            for (i, name) in SHAPES.iter().enumerate() {
+                ui.selectable_value(&mut st.shape, i as u32, *name);
+            }
+        });
         if ui.button(tr("Add Object")).clicked() {
             let shape = SHAPES[st.shape as usize % SHAPES.len()];
             run(app, ctx, "studio.addObject", json!({"layer": st.layer, "effect": st.effect, "shape": shape}));
         }
         ui.separator();
-        egui::ComboBox::from_id_salt("studio-mode")
-            .selected_text(tr(MODES[st.mode as usize % MODES.len()]))
-            .show_ui(ui, |ui| {
-                for (i, name) in MODES.iter().enumerate() {
-                    ui.selectable_value(&mut st.mode, i as u32, tr(name));
-                }
-            });
+        egui::ComboBox::from_id_salt("studio-mode").selected_text(tr(MODES[st.mode as usize % MODES.len()])).show_ui(ui, |ui| {
+            for (i, name) in MODES.iter().enumerate() {
+                ui.selectable_value(&mut st.mode, i as u32, tr(name));
+            }
+        });
         ui.separator();
-        egui::ComboBox::from_id_salt("studio-view")
-            .selected_text(if st.ortho { tr("Orthographic") } else { tr("Perspective") })
-            .show_ui(ui, |ui| {
-                ui.selectable_value(&mut st.ortho, false, tr("Perspective"));
-                ui.selectable_value(&mut st.ortho, true, tr("Orthographic"));
-            });
+        egui::ComboBox::from_id_salt("studio-view").selected_text(if st.ortho { tr("Orthographic") } else { tr("Perspective") }).show_ui(ui, |ui| {
+            ui.selectable_value(&mut st.ortho, false, tr("Perspective"));
+            ui.selectable_value(&mut st.ortho, true, tr("Orthographic"));
+        });
         // The composition camera is the render camera; the editor camera is only for navigation.
-        if ui
-            .selectable_label(st.comp_camera, tr("Composition Camera"))
-            .on_hover_text(tr("The final render always uses the composition camera"))
-            .clicked()
-        {
+        if ui.selectable_label(st.comp_camera, tr("Composition Camera")).on_hover_text(tr("The final render always uses the composition camera")).clicked() {
             st.comp_camera = true;
         }
         if ui.selectable_label(!st.comp_camera, tr("Editor Camera")).clicked() {
@@ -369,7 +351,13 @@ fn viewport(app: &mut EffectcraftApp, ctx: &egui::Context, ui: &mut egui::Ui, t:
     };
     let img_rect = Rect::from_min_max(rect.min, rect.min + vec2(w as f32, h as f32));
     ui.painter().image(tex.id(), img_rect, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
-    ui.painter().text(img_rect.left_bottom() - vec2(0.0, 12.0), egui::Align2::LEFT_BOTTOM, format!("{w} × {h}  ·  {}", if st.comp_camera { tr("Composition Camera") } else { tr("Editor Camera") }), Tokens::ui(10.0), t.text_dim);
+    ui.painter().text(
+        img_rect.left_bottom() - vec2(0.0, 12.0),
+        egui::Align2::LEFT_BOTTOM,
+        format!("{w} × {h}  ·  {}", if st.comp_camera { tr("Composition Camera") } else { tr("Editor Camera") }),
+        Tokens::ui(10.0),
+        t.text_dim,
+    );
     // Picking.
     let pick_at = |p: egui::Pos2| -> Option<u64> {
         let x = ((p.x - img_rect.min.x) / img_rect.width() * w as f32).floor();
@@ -413,7 +401,12 @@ fn viewport(app: &mut EffectcraftApp, ctx: &egui::Context, ui: &mut egui::Ui, t:
                 let add = ui.input(|i| i.modifiers.command || i.modifiers.shift);
                 // The preview's ids are 1-based indices into the scene's objects.
                 if let Ok(scene) = app.session.execute("studio.scene", json!({"layer": st.layer, "effect": st.effect}))
-                    && let Some(uid) = scene.get("objects").and_then(|v| v.as_array()).and_then(|a| a.get(id as usize - 1)).and_then(|o| o.get("object")).and_then(serde_json::Value::as_u64)
+                    && let Some(uid) = scene
+                        .get("objects")
+                        .and_then(|v| v.as_array())
+                        .and_then(|a| a.get(id as usize - 1))
+                        .and_then(|o| o.get("object"))
+                        .and_then(serde_json::Value::as_u64)
                 {
                     if add {
                         if let Some(i) = st.selection.iter().position(|u| *u == uid) {
@@ -442,17 +435,35 @@ fn viewport(app: &mut EffectcraftApp, ctx: &egui::Context, ui: &mut egui::Ui, t:
             let shift = ui.input(|i| i.modifiers.shift);
             let scene = app.session.execute("studio.scene", json!({"layer": st.layer, "effect": st.effect})).ok();
             for uid in st.selection.clone() {
-                let Some(o) = scene.as_ref().and_then(|s| s.get("objects")).and_then(|v| v.as_array()).and_then(|a| a.iter().find(|o| o.get("object").and_then(serde_json::Value::as_u64) == Some(uid))) else { continue };
+                let Some(o) = scene
+                    .as_ref()
+                    .and_then(|s| s.get("objects"))
+                    .and_then(|v| v.as_array())
+                    .and_then(|a| a.iter().find(|o| o.get("object").and_then(serde_json::Value::as_u64) == Some(uid)))
+                else {
+                    continue;
+                };
                 match st.mode {
                     1 => {
-                        let rotation = [arr3(o.get("rotation"))[0] + f64::from(d.y) * 0.5, arr3(o.get("rotation"))[1] + f64::from(d.x) * 0.5, arr3(o.get("rotation"))[2]];
-                        run(app, ctx, "studio.setObject", json!({"layer": st.layer, "effect": st.effect, "object": uid, "rotation": rotation, "merge": format!("studio-rotate-{uid}")}));
+                        let rotation =
+                            [arr3(o.get("rotation"))[0] + f64::from(d.y) * 0.5, arr3(o.get("rotation"))[1] + f64::from(d.x) * 0.5, arr3(o.get("rotation"))[2]];
+                        run(
+                            app,
+                            ctx,
+                            "studio.setObject",
+                            json!({"layer": st.layer, "effect": st.effect, "object": uid, "rotation": rotation, "merge": format!("studio-rotate-{uid}")}),
+                        );
                     }
                     2 => {
                         let s0 = arr3(o.get("scale"));
                         let f = (1.0 + f64::from(-d.y) * 0.005).clamp(0.05, 20.0);
                         let scale = [s0[0] * f, s0[1] * f, s0[2] * f];
-                        run(app, ctx, "studio.setObject", json!({"layer": st.layer, "effect": st.effect, "object": uid, "scale": scale, "merge": format!("studio-scale-{uid}")}));
+                        run(
+                            app,
+                            ctx,
+                            "studio.setObject",
+                            json!({"layer": st.layer, "effect": st.effect, "object": uid, "scale": scale, "merge": format!("studio-scale-{uid}")}),
+                        );
                     }
                     _ => {
                         let p0 = arr3(o.get("position"));
@@ -462,7 +473,12 @@ fn viewport(app: &mut EffectcraftApp, ctx: &egui::Context, ui: &mut egui::Ui, t:
                             let depth = if shift { forward[k] * f64::from(d.y) * wpp } else { 0.0 };
                             p[k] = p0[k] + nudge + depth;
                         }
-                        run(app, ctx, "studio.setObject", json!({"layer": st.layer, "effect": st.effect, "object": uid, "position": p, "merge": format!("studio-move-{uid}")}));
+                        run(
+                            app,
+                            ctx,
+                            "studio.setObject",
+                            json!({"layer": st.layer, "effect": st.effect, "object": uid, "position": p, "merge": format!("studio-move-{uid}")}),
+                        );
                     }
                 }
             }
@@ -524,31 +540,66 @@ fn properties(app: &mut EffectcraftApp, ctx: &egui::Context, ui: &mut egui::Ui, 
                         });
                     });
                     if let Some(p) = vec3_row(ui, tr("Position"), arr3(o.get("position")), 1.0, " px") {
-                        run(app, ctx, "studio.setObject", json!({"layer": st.layer, "effect": st.effect, "object": uid, "position": p, "merge": format!("studio-pos-{uid}")}));
+                        run(
+                            app,
+                            ctx,
+                            "studio.setObject",
+                            json!({"layer": st.layer, "effect": st.effect, "object": uid, "position": p, "merge": format!("studio-pos-{uid}")}),
+                        );
                     }
                     if let Some(r) = vec3_row(ui, tr("Rotation"), arr3(o.get("rotation")), 0.5, "°") {
-                        run(app, ctx, "studio.setObject", json!({"layer": st.layer, "effect": st.effect, "object": uid, "rotation": r, "merge": format!("studio-rot-{uid}")}));
+                        run(
+                            app,
+                            ctx,
+                            "studio.setObject",
+                            json!({"layer": st.layer, "effect": st.effect, "object": uid, "rotation": r, "merge": format!("studio-rot-{uid}")}),
+                        );
                     }
                     if let Some(s) = vec3_row(ui, tr("Scale"), arr3(o.get("scale")), 0.5, " %") {
-                        run(app, ctx, "studio.setObject", json!({"layer": st.layer, "effect": st.effect, "object": uid, "scale": s, "merge": format!("studio-scl-{uid}")}));
+                        run(
+                            app,
+                            ctx,
+                            "studio.setObject",
+                            json!({"layer": st.layer, "effect": st.effect, "object": uid, "scale": s, "merge": format!("studio-scl-{uid}")}),
+                        );
                     }
                     if let Some(sz) = vec3_row(ui, tr("Size"), arr3(o.get("size")), 1.0, " px") {
-                        run(app, ctx, "studio.setObject", json!({"layer": st.layer, "effect": st.effect, "object": uid, "size": sz, "merge": format!("studio-size-{uid}")}));
+                        run(
+                            app,
+                            ctx,
+                            "studio.setObject",
+                            json!({"layer": st.layer, "effect": st.effect, "object": uid, "size": sz, "merge": format!("studio-size-{uid}")}),
+                        );
                     }
                     // Shape dimensions.
                     ui.horizontal(|ui| {
                         ui.label(tr("Radius"));
                         if let Some(v) = component(ui, num(&o, "radius", 150.0), 1.0, " px") {
-                            run(app, ctx, "studio.setObject", json!({"layer": st.layer, "effect": st.effect, "object": uid, "radius": v, "merge": format!("studio-rad-{uid}")}));
+                            run(
+                                app,
+                                ctx,
+                                "studio.setObject",
+                                json!({"layer": st.layer, "effect": st.effect, "object": uid, "radius": v, "merge": format!("studio-rad-{uid}")}),
+                            );
                         }
                         ui.label(tr("Height"));
                         if let Some(v) = component(ui, num(&o, "height", 300.0), 1.0, " px") {
-                            run(app, ctx, "studio.setObject", json!({"layer": st.layer, "effect": st.effect, "object": uid, "height": v, "merge": format!("studio-hei-{uid}")}));
+                            run(
+                                app,
+                                ctx,
+                                "studio.setObject",
+                                json!({"layer": st.layer, "effect": st.effect, "object": uid, "height": v, "merge": format!("studio-hei-{uid}")}),
+                            );
                         }
                     });
                     // Material.
                     let current = o.get("material").and_then(serde_json::Value::as_u64).unwrap_or(0);
-                    let label = materials.iter().find(|m| m.get("material").and_then(serde_json::Value::as_u64) == Some(current)).and_then(|m| m.get("name")).and_then(serde_json::Value::as_str).unwrap_or("None");
+                    let label = materials
+                        .iter()
+                        .find(|m| m.get("material").and_then(serde_json::Value::as_u64) == Some(current))
+                        .and_then(|m| m.get("name"))
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("None");
                     ui.horizontal(|ui| {
                         ui.label(tr("Material"));
                         egui::ComboBox::from_id_salt("studio-props-material").selected_text(label).show_ui(ui, |ui| {
@@ -563,7 +614,12 @@ fn properties(app: &mut EffectcraftApp, ctx: &egui::Context, ui: &mut egui::Ui, 
                     });
                     // Parenting.
                     let parent = o.get("parent").and_then(serde_json::Value::as_u64).unwrap_or(0);
-                    let plabel = objects.iter().find(|x| x.get("object").and_then(serde_json::Value::as_u64) == Some(parent)).and_then(|x| x.get("name")).and_then(serde_json::Value::as_str).unwrap_or("None");
+                    let plabel = objects
+                        .iter()
+                        .find(|x| x.get("object").and_then(serde_json::Value::as_u64) == Some(parent))
+                        .and_then(|x| x.get("name"))
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("None");
                     ui.horizontal(|ui| {
                         ui.label(tr("Parent"));
                         egui::ComboBox::from_id_salt("studio-props-parent").selected_text(plabel).show_ui(ui, |ui| {
@@ -625,7 +681,12 @@ fn properties(app: &mut EffectcraftApp, ctx: &egui::Context, ui: &mut egui::Ui, 
             if background != 0 {
                 let mut c = rgba(&settings.get("backgroundColor").cloned().unwrap_or_default());
                 if ui.color_edit_button_rgb(&mut c).changed() {
-                    run(app, ctx, "studio.setScene", json!({"layer": st.layer, "effect": st.effect, "backgroundColor": [c[0], c[1], c[2]], "merge": "studio-scene"}));
+                    run(
+                        app,
+                        ctx,
+                        "studio.setScene",
+                        json!({"layer": st.layer, "effect": st.effect, "backgroundColor": [c[0], c[1], c[2]], "merge": "studio-scene"}),
+                    );
                 }
             }
             ui.separator();
@@ -652,7 +713,12 @@ fn material_editor(app: &mut EffectcraftApp, ctx: &egui::Context, ui: &mut egui:
     ui.horizontal(|ui| {
         ui.label(tr("Base Color"));
         if ui.color_edit_button_rgb(&mut base).changed() {
-            run(app, ctx, "studio.setMaterial", json!({"layer": st.layer, "effect": st.effect, "material": mu, "baseColor": [base[0], base[1], base[2]], "merge": "studio-mat"}));
+            run(
+                app,
+                ctx,
+                "studio.setMaterial",
+                json!({"layer": st.layer, "effect": st.effect, "material": mu, "baseColor": [base[0], base[1], base[2]], "merge": "studio-mat"}),
+            );
         }
     });
     let mut metallic = num(m, "metallic", 0.0);
@@ -676,6 +742,11 @@ fn material_editor(app: &mut EffectcraftApp, ctx: &egui::Context, ui: &mut egui:
     });
     let mut strength = num(m, "emissionStrength", 0.0);
     if ui.add(egui::Slider::new(&mut strength, 0.0..=20.0).text(tr("Emission Strength"))).changed() {
-        run(app, ctx, "studio.setMaterial", json!({"layer": st.layer, "effect": st.effect, "material": mu, "emissionStrength": strength, "merge": "studio-mat"}));
+        run(
+            app,
+            ctx,
+            "studio.setMaterial",
+            json!({"layer": st.layer, "effect": st.effect, "material": mu, "emissionStrength": strength, "merge": "studio-mat"}),
+        );
     }
 }

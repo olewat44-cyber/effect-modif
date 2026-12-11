@@ -67,8 +67,7 @@ fn prefs_reset(s: &mut Session, p: &Value) -> Result<Value> {
 fn prefs_preset(s: &mut Session, p: &Value) -> Result<Value> {
     let name = str_p(p, "name").unwrap_or("lowEnd");
     let installed = s.sys_memory.map(|m| m.total).filter(|t| *t > 0).or_else(|| crate::sysinfo::memory().map(|m| m.total));
-    let pairs = crate::prefs::preset_values(name, installed)
-        .ok_or_else(|| bad("prefs.preset", format!("unknown preset `{name}` (see presets)")))?;
+    let pairs = crate::prefs::preset_values(name, installed).ok_or_else(|| bad("prefs.preset", format!("unknown preset `{name}` (see presets)")))?;
     let mut next = s.prefs.clone();
     let mut changed = serde_json::Map::new();
     let mut previous = serde_json::Map::new();
