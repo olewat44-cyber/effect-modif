@@ -235,6 +235,7 @@ opt-level = 3
 [profile.release]
 lto = "thin"
 codegen-units = 1
+strip = true
 
 [patch.crates-io]
 hayro-syntax = { git = "https://github.com/storytold/craft-libs", rev = "8fa4db64a9bb943520259ea95331a303ba788f21", version = "=0.7.2" }
