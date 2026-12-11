@@ -68,6 +68,7 @@ mod settings;
 pub mod shape_stroke;
 pub mod shape_tool;
 mod stubs;
+pub mod studio;
 mod styles;
 mod text_anim;
 pub mod text_edit;
@@ -240,6 +241,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(roto_cmds::specs());
         v.extend(paint::specs());
         v.extend(puppet::specs());
+        v.extend(studio::specs());
         v.extend(liquify::specs());
         v.extend(settings::specs());
         v.extend(app_more::specs());

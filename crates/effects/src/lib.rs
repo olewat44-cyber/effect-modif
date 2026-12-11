@@ -60,6 +60,7 @@ pub mod roto;
 mod sim;
 mod sim2;
 mod sim3;
+pub mod studio;
 mod stylize2;
 mod stylize3;
 mod textfx;
@@ -136,6 +137,7 @@ pub use vr::{equi_dir as vr_equi_dir, rotation as vr_rotation};
 
 /// Effect categories in Effects & Presets order.
 pub const CATEGORIES: &[&str] = &[
+    "3D",
     "3D Channel",
     "Audio",
     "Blur & Sharpen",
@@ -755,6 +757,7 @@ pub fn registry() -> &'static [EffectSpec] {
         v.extend(audio_fx::specs());
         v.extend(paint::specs());
         v.extend(puppet::specs());
+        v.extend(studio::specs());
         v.extend(warp_stab::specs());
         v.extend(camera_tracker::specs());
         v.extend(face_track::specs());
