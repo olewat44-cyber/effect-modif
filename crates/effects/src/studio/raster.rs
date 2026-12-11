@@ -382,7 +382,7 @@ fn raster(
                         continue;
                     }
                     let di = (py * w + px) * aa * aa + si * aa + sj;
-                    if iw <= depth[di] {
+                    if iw <= f64::from(depth[di]) {
                         continue;
                     }
                     depth[di] = iw as f32;
