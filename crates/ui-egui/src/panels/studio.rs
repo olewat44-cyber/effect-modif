@@ -396,8 +396,9 @@ fn viewport(app: &mut EffectcraftApp, ctx: &egui::Context, ui: &mut egui::Ui, t:
     // Orbit / pan with the right and middle buttons.
     if resp.dragged_by(egui::PointerButton::Secondary) {
         let d = resp.drag_delta();
-        st.yaw -= f64::from(d.x) * 0.4;
-        st.pitch = (st.pitch + f64::from(d.y) * 0.3).clamp(-89.0, 89.0);
+        // Dragging right orbits the camera to the right; dragging down looks down.
+        st.yaw += f64::from(d.x) * 0.4;
+        st.pitch = (st.pitch - f64::from(d.y) * 0.3).clamp(-89.0, 89.0);
     }
     if resp.dragged_by(egui::PointerButton::Middle) {
         // Pan: move the orbit centre with the pointer along the view plane.
@@ -539,8 +540,8 @@ fn viewport(app: &mut EffectcraftApp, ctx: &egui::Context, ui: &mut egui::Ui, t:
                 }
             } else {
                 // Orbit.
-                st.yaw -= f64::from(d.x) * 0.4;
-                st.pitch = (st.pitch + f64::from(d.y) * 0.3).clamp(-89.0, 89.0);
+                st.yaw += f64::from(d.x) * 0.4;
+                st.pitch = (st.pitch - f64::from(d.y) * 0.3).clamp(-89.0, 89.0);
             }
         }
     }
@@ -550,15 +551,35 @@ fn viewport(app: &mut EffectcraftApp, ctx: &egui::Context, ui: &mut egui::Ui, t:
         run(app, ctx, "studio.removeObjects", json!({"layer": st.layer, "effect": st.effect, "objects": objects}));
         st.selection.clear();
     }
-    // The axis indicator.
-    let axis = Rect::from_min_size(rect.left_top() + vec2(10.0, 10.0), vec2(40.0, 40.0));
-    let o = axis.right_center();
-    let x_col = Color32::from_rgb(0xd0, 0x50, 0x50);
-    let y_col = Color32::from_rgb(0x60, 0xc0, 0x60);
-    let z_col = Color32::from_rgb(0x50, 0x80, 0xe0);
-    ui.painter().line_segment([o, o + vec2(-26.0, 0.0)], egui::Stroke::new(1.5, x_col));
-    ui.painter().line_segment([o, o + vec2(0.0, -26.0)], egui::Stroke::new(1.5, y_col));
-    ui.painter().line_segment([o, o + vec2(14.0, 16.0)], egui::Stroke::new(1.5, z_col));
+    // The axis indicator: follows the editor camera orientation, independent of the
+    // composition camera. Positive ends are marked with a dot and a label so the
+    // positive and negative directions stay distinguishable.
+    let axis_center = rect.left_top() + vec2(24.0, 24.0);
+    let cam = effectcraft_effects::studio::view_camera(st.yaw, st.pitch, st.distance, [0.0, 0.0, 0.0], 100.0, 100.0, st.ortho);
+    let norm3 = |v: [f64; 3]| -> [f64; 3] {
+        let l = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+        if l > 1e-12 { [v[0] / l, v[1] / l, v[2] / l] } else { [0.0, 0.0, 1.0] }
+    };
+    let rx = norm3([cam.m[0][0], cam.m[0][1], cam.m[0][2]]);
+    let ry = norm3([cam.m[1][0], cam.m[1][1], cam.m[1][2]]);
+    let dot3 = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    let proj = |w: [f64; 3]| -> egui::Vec2 { vec2(dot3(rx, w) as f32, dot3(ry, w) as f32) };
+    let scale = 16.0_f32;
+    let axes: [([f64; 3], Color32, &str); 3] = [
+        ([1.0, 0.0, 0.0], Color32::from_rgb(0xd0, 0x50, 0x50), "X"),
+        ([0.0, 1.0, 0.0], Color32::from_rgb(0x60, 0xc0, 0x60), "Y"),
+        ([0.0, 0.0, 1.0], Color32::from_rgb(0x50, 0x80, 0xe0), "Z"),
+    ];
+    for (v, color, label) in axes {
+        let d = proj(v) * scale;
+        let pos_end = axis_center + d;
+        let neg_end = axis_center - d;
+        let dim = Color32::from_rgba_premultiplied(color.r() / 2, color.g() / 2, color.b() / 2, 120);
+        ui.painter().line_segment([neg_end, axis_center], egui::Stroke::new(1.0, dim));
+        ui.painter().line_segment([axis_center, pos_end], egui::Stroke::new(1.5, color));
+        ui.painter().circle_filled(pos_end, 2.5, color);
+        ui.painter().text(pos_end + vec2(3.0, -3.0), egui::Align2::LEFT_BOTTOM, label, Tokens::ui(9.0), color);
+    }
 }
 
 fn properties(app: &mut EffectcraftApp, ctx: &egui::Context, ui: &mut egui::Ui, t: &Tokens, st: &mut StudioState, width: f32) {

@@ -125,7 +125,7 @@ pub struct Options {
     pub ambient: f64,
     pub light: V3,
     pub light_intensity: f64,
-    /// Draw the viewport grid on the `z = 0` plane (an editor aid; the final render leaves it
+    /// Draw the viewport grid on the `y = 0` ground plane (an editor aid; the final render leaves it
     /// off).
     pub grid: bool,
 }
@@ -215,7 +215,7 @@ pub fn render(scene: &Scene, camera: &Camera, screen: &Screen, w: u32, h: u32, o
     (out, ids)
 }
 
-/// Draw the editor's grid: lines on the `z = 0` plane, only into pixels nothing was drawn on (so
+/// Draw the editor's grid: lines on the `y = 0` ground plane, only into pixels nothing was drawn on (so
 /// it reads as the ground grid behind the scene without touching the objects).
 fn draw_grid(out: &mut [[f32; 4]], camera: &Camera, screen: &Screen, (w, h): (usize, usize)) {
     // Adaptive step so the grid stays usable at different zoom levels.
@@ -230,7 +230,7 @@ fn draw_grid(out: &mut [[f32; 4]], camera: &Camera, screen: &Screen, (w, h): (us
     let n = 30;
     let e = f64::from(n) * step;
     // axis: 0 = none, 1 = X axis (red), 2 = Z axis (blue)
-    let mut line = |a: V3, b: V3, _bright: bool, axis: u8| {
+    let mut line = |a: V3, b: V3, major: bool, axis: u8| {
         let Some((a, b)) = clip_line(camera, a, b) else { return };
         let px = |p: V3| camera.project(p).map(|(s, _)| [s[0] * screen.scale + screen.offset[0], s[1] * screen.scale + screen.offset[1]]);
         let (Some(pa), Some(pb)) = (px(a), px(b)) else { return };
@@ -238,7 +238,7 @@ fn draw_grid(out: &mut [[f32; 4]], camera: &Camera, screen: &Screen, (w, h): (us
             (0.95f32, 0.35f32, 0.35f32, 0.75f32)
         } else if axis == 2 {
             (0.35f32, 0.55f32, 0.95f32, 0.75f32)
-        } else if _bright {
+        } else if major {
             (0.75f32, 0.75f32, 0.78f32, 0.55f32)
         } else {
             (0.40f32, 0.40f32, 0.42f32, 0.35f32)
@@ -262,11 +262,12 @@ fn draw_grid(out: &mut [[f32; 4]], camera: &Camera, screen: &Screen, (w, h): (us
     };
     for k in -n..=n {
         let t = f64::from(k) * step;
-        let bright = k == 0;
-        // Lines of constant X (vertical in screen): X-axis colour when k == 0.
-        line([t, -e, 0.0], [t, e, 0.0], bright, if k == 0 { 1 } else { 0 });
-        // Lines of constant Y (horizontal in screen): Z-axis colour when k == 0.
-        line([-e, t, 0.0], [e, t, 0.0], bright, if k == 0 { 2 } else { 0 });
+        // Major lines every fifth step stay visible; the two centre axes are the brightest.
+        let major = k == 0 || k % 5 == 0;
+        // Ground plane is Y = 0 (X-Z plane). Lines of constant X vary Z (X axis = red when k == 0).
+        line([t, 0.0, -e], [t, 0.0, e], major, if k == 0 { 1 } else { 0 });
+        // Lines of constant Z vary X (Z axis = blue when k == 0).
+        line([-e, 0.0, t], [e, 0.0, t], major, if k == 0 { 2 } else { 0 });
     }
 }
 
