@@ -401,10 +401,10 @@ fn set_scene(s: &mut Session, p: &Value) -> Result<Value> {
             set.push((m, KV::Scalar(v)));
         }
     }
-    if let Some(a) = p.get("backgroundColor").and_then(|v| v.as_array()) {
-        if let (Some(r), Some(g), Some(b)) = (a.first().and_then(Value::as_f64), a.get(1).and_then(Value::as_f64), a.get(2).and_then(Value::as_f64)) {
-            set.push(("backgroundColor", KV::Color([r, g, b, 1.0])));
-        }
+    if let Some(a) = p.get("backgroundColor").and_then(|v| v.as_array())
+        && let (Some(r), Some(g), Some(b)) = (a.first().and_then(Value::as_f64), a.get(1).and_then(Value::as_f64), a.get(2).and_then(Value::as_f64))
+    {
+        set.push(("backgroundColor", KV::Color([r, g, b, 1.0])));
     }
     if set.is_empty() {
         return Err(bad(CMD, "nothing to set (quality, ambient, lightIntensity, lightAzimuth, lightElevation, background, backgroundColor)"));

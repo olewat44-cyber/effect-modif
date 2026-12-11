@@ -338,16 +338,16 @@ fn outliner(app: &mut EffectcraftApp, ctx: &egui::Context, ui: &mut egui::Ui, t:
                 st.selection.clear();
             }
         });
-        if let Some((uid, add)) = pick {
-            if add {
+        match pick {
+            Some((uid, true)) => {
                 if let Some(i) = st.selection.iter().position(|u| *u == uid) {
                     st.selection.remove(i);
                 } else {
                     st.selection.push(uid);
                 }
-            } else {
-                st.selection = vec![uid];
             }
+            Some((uid, false)) => st.selection = vec![uid],
+            None => {}
         }
         if let Some((uid, v)) = toggle {
             run(app, ctx, "studio.setObject", json!({"layer": st.layer, "effect": st.effect, "object": uid, "visible": v}));
