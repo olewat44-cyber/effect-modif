@@ -197,26 +197,39 @@ pub fn show(app: &mut EffectcraftApp, ctx: &egui::Context) {
     let mut open = true;
     let t = app.tokens;
     let mut done = false;
-    egui::Window::new(tr("3D Studio")).open(&mut open).default_size(vec2(1180.0, 720.0)).min_size(vec2(760.0, 480.0)).resizable(true).show(ctx, |ui| {
-        done = toolbar(app, ctx, ui, &mut st);
-        ui.separator();
-        ui.horizontal_top(|ui| {
-            outliner(app, ctx, ui, &t, &mut st);
+    // Keep the editor inside the available display area.
+    let screen = ctx.screen_rect();
+    let max_w = (screen.width() - 40.0).max(760.0);
+    let max_h = (screen.height() - 40.0).max(480.0);
+    egui::Window::new(tr("3D Studio"))
+        .open(&mut open)
+        .default_size(vec2(1180.0_f32.min(max_w), 720.0_f32.min(max_h)))
+        .min_size(vec2(760.0, 480.0))
+        .max_size(vec2(max_w, max_h))
+        .resizable(true)
+        .show(ctx, |ui| {
+            done = toolbar(app, ctx, ui, &mut st);
             ui.separator();
-            let avail = ui.available_size();
-            let right_w = 268.0_f32.min(avail.x * 0.34);
-            let view_w = (avail.x - right_w - 12.0).max(160.0);
-            viewport(app, ctx, ui, &t, &mut st, vec2(view_w, (avail.y - 34.0).max(120.0)));
+            ui.horizontal_top(|ui| {
+                outliner(app, ctx, ui, &t, &mut st);
+                ui.separator();
+                let avail = ui.available_size();
+                let outliner_w = 200.0_f32;
+                let right_w = 268.0_f32.min(avail.x * 0.34);
+                let view_w = (avail.x - outliner_w - right_w - 24.0).max(160.0);
+                viewport(app, ctx, ui, &t, &mut st, vec2(view_w, (avail.y - 34.0).max(120.0)));
+                ui.separator();
+                properties(app, ctx, ui, &t, &mut st, right_w);
+            });
             ui.separator();
-            properties(app, ctx, ui, &t, &mut st, right_w);
-        });
-        ui.separator();
-        ui.label(
-            egui::RichText::new(tr("Animation: keyframe Position, Rotation and Scale on the effect's properties in Effect Controls; the Timeline shows them."))
+            ui.label(
+                egui::RichText::new(tr(
+                    "Animation: keyframe Position, Rotation and Scale on the effect's properties in Effect Controls; the Timeline shows them.",
+                ))
                 .font(Tokens::ui(11.0))
                 .color(t.text_dim),
-        );
-    });
+            );
+        });
     if !open || done {
         ctx.data_mut(|d| d.remove::<StudioState>(state_id()));
         ctx.data_mut(|d| d.remove::<CachedPreview>(preview_id()));
@@ -237,7 +250,16 @@ fn toolbar(app: &mut EffectcraftApp, ctx: &egui::Context, ui: &mut egui::Ui, st:
         });
         if ui.button(tr("Add Object")).clicked() {
             let shape = SHAPES[st.shape as usize % SHAPES.len()];
-            run(app, ctx, "studio.addObject", json!({"layer": st.layer, "effect": st.effect, "shape": shape}));
+            match crate::menus::invoke(app, ctx, "studio.addObject", json!({"layer": st.layer, "effect": st.effect, "shape": shape})) {
+                Ok(v) => {
+                    if let Some(uid) = v.get("object").and_then(serde_json::Value::as_u64)
+                        && uid != 0
+                    {
+                        st.selection = vec![uid];
+                    }
+                }
+                Err(e) => app.ui.status = e,
+            }
         }
         ui.separator();
         egui::ComboBox::from_id_salt("studio-mode").selected_text(tr(MODES[st.mode as usize % MODES.len()])).show_ui(ui, |ui| {
@@ -342,10 +364,13 @@ fn outliner(app: &mut EffectcraftApp, ctx: &egui::Context, ui: &mut egui::Ui, t:
 fn viewport(app: &mut EffectcraftApp, ctx: &egui::Context, ui: &mut egui::Ui, t: &Tokens, st: &mut StudioState, size: egui::Vec2) {
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click_and_drag());
     ui.painter().rect_filled(rect, 2.0, Color32::from_rgb(0x20, 0x20, 0x22));
+    let scroll = if resp.hovered() { ui.input(|i| i.smooth_scroll_delta.y) } else { 0.0 };
+    let interacting = resp.dragged() || scroll.abs() > 0.0;
     let w = (rect.width().max(16.0) as u32).min(960);
     let h = (rect.height().max(16.0) as u32).min(720);
+    let (rw, rh) = if interacting { ((w / 2).max(16), (h / 2).max(16)) } else { (w, h) };
     let aa = 1;
-    let Some((tex, ids)) = preview(app, ctx, st, w, h, aa) else {
+    let Some((tex, ids)) = preview(app, ctx, st, rw, rh, aa) else {
         ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, tr("Nothing to preview"), Tokens::ui(12.0), t.text_dim);
         return;
     };
@@ -360,12 +385,12 @@ fn viewport(app: &mut EffectcraftApp, ctx: &egui::Context, ui: &mut egui::Ui, t:
     );
     // Picking.
     let pick_at = |p: egui::Pos2| -> Option<u64> {
-        let x = ((p.x - img_rect.min.x) / img_rect.width() * w as f32).floor();
-        let y = ((p.y - img_rect.min.y) / img_rect.height() * h as f32).floor();
-        if x < 0.0 || y < 0.0 || x >= w as f32 || y >= h as f32 {
+        let x = ((p.x - img_rect.min.x) / img_rect.width() * rw as f32).floor();
+        let y = ((p.y - img_rect.min.y) / img_rect.height() * rh as f32).floor();
+        if x < 0.0 || y < 0.0 || x >= rw as f32 || y >= rh as f32 {
             return None;
         }
-        let id = ids.get(y as usize * w as usize + x as usize).copied().unwrap_or(0);
+        let id = ids.get(y as usize * rw as usize + x as usize).copied().unwrap_or(0);
         (id > 0).then_some(u64::from(id))
     };
     // Orbit / pan with the right and middle buttons.
@@ -423,64 +448,99 @@ fn viewport(app: &mut EffectcraftApp, ctx: &egui::Context, ui: &mut egui::Ui, t:
             None => {}
         }
     }
-    // Dragging the selection: move on the camera plane, rotate, or scale.
-    if resp.dragged_by(egui::PointerButton::Primary) && !st.selection.is_empty() {
+    // Dragging: transform the selection when starting on a selected object, otherwise orbit the
+    // editor camera (left mouse drag orbits).
+    // Latch whether this drag started on a selected object, so a transform keeps going even
+    // when the pointer leaves the object during the drag.
+    if resp.drag_started() {
+        let started_on_selected = if !st.selection.is_empty() {
+            resp.interact_pointer_pos()
+                .and_then(|p| pick_at(p))
+                .map(|id| {
+                    app.session
+                        .execute("studio.scene", json!({"layer": st.layer, "effect": st.effect}))
+                        .ok()
+                        .and_then(|scene| scene.get("objects")?.as_array()?.get(id as usize - 1)?.get("object")?.as_u64())
+                        .map(|uid| st.selection.contains(&uid))
+                        .unwrap_or(false)
+                })
+                .unwrap_or(false)
+        } else {
+            false
+        };
+        ctx.data_mut(|d| d.insert_temp(egui::Id::new("studio-drag-on-selected"), started_on_selected));
+    }
+    let hit_selected = ctx.data(|d| d.get_temp::<bool>(egui::Id::new("studio-drag-on-selected"))).unwrap_or(false);
+    if !resp.dragged() {
+        ctx.data_mut(|d| d.remove::<bool>(egui::Id::new("studio-drag-on-selected")));
+    }
+    if resp.dragged_by(egui::PointerButton::Primary) {
         let d = resp.drag_delta();
         if d.length() > 0.0 {
-            let (sy, cy) = st.yaw.to_radians().sin_cos();
-            let right = [cy, 0.0, -sy];
-            let down = [0.0, 1.0, 0.0];
-            let forward = [st.pitch.to_radians().cos() * sy, -st.pitch.to_radians().sin(), st.pitch.to_radians().cos() * cy];
-            let wpp = world_per_pixel(st.distance, rect.height());
-            let shift = ui.input(|i| i.modifiers.shift);
-            let scene = app.session.execute("studio.scene", json!({"layer": st.layer, "effect": st.effect})).ok();
-            for uid in st.selection.clone() {
-                let Some(o) = scene
-                    .as_ref()
-                    .and_then(|s| s.get("objects"))
-                    .and_then(|v| v.as_array())
-                    .and_then(|a| a.iter().find(|o| o.get("object").and_then(serde_json::Value::as_u64) == Some(uid)))
-                else {
-                    continue;
-                };
-                match st.mode {
-                    1 => {
-                        let rotation =
-                            [arr3(o.get("rotation"))[0] + f64::from(d.y) * 0.5, arr3(o.get("rotation"))[1] + f64::from(d.x) * 0.5, arr3(o.get("rotation"))[2]];
-                        run(
-                            app,
-                            ctx,
-                            "studio.setObject",
-                            json!({"layer": st.layer, "effect": st.effect, "object": uid, "rotation": rotation, "merge": format!("studio-rotate-{uid}")}),
-                        );
-                    }
-                    2 => {
-                        let s0 = arr3(o.get("scale"));
-                        let f = (1.0 + f64::from(-d.y) * 0.005).clamp(0.05, 20.0);
-                        let scale = [s0[0] * f, s0[1] * f, s0[2] * f];
-                        run(
-                            app,
-                            ctx,
-                            "studio.setObject",
-                            json!({"layer": st.layer, "effect": st.effect, "object": uid, "scale": scale, "merge": format!("studio-scale-{uid}")}),
-                        );
-                    }
-                    _ => {
-                        let p0 = arr3(o.get("position"));
-                        let mut p = [0.0; 3];
-                        for k in 0..3 {
-                            let nudge = right[k] * f64::from(d.x) * wpp + down[k] * f64::from(d.y) * wpp;
-                            let depth = if shift { forward[k] * f64::from(d.y) * wpp } else { 0.0 };
-                            p[k] = p0[k] + nudge + depth;
+            let hit_selected = hit_selected;
+            if hit_selected {
+                let (sy, cy) = st.yaw.to_radians().sin_cos();
+                let right = [cy, 0.0, -sy];
+                let down = [0.0, 1.0, 0.0];
+                let forward = [st.pitch.to_radians().cos() * sy, -st.pitch.to_radians().sin(), st.pitch.to_radians().cos() * cy];
+                let wpp = world_per_pixel(st.distance, rect.height());
+                let shift = ui.input(|i| i.modifiers.shift);
+                let scene = app.session.execute("studio.scene", json!({"layer": st.layer, "effect": st.effect})).ok();
+                for uid in st.selection.clone() {
+                    let Some(o) = scene
+                        .as_ref()
+                        .and_then(|s| s.get("objects"))
+                        .and_then(|v| v.as_array())
+                        .and_then(|a| a.iter().find(|o| o.get("object").and_then(serde_json::Value::as_u64) == Some(uid)))
+                    else {
+                        continue;
+                    };
+                    match st.mode {
+                        1 => {
+                            let rotation = [
+                                arr3(o.get("rotation"))[0] + f64::from(d.y) * 0.5,
+                                arr3(o.get("rotation"))[1] + f64::from(d.x) * 0.5,
+                                arr3(o.get("rotation"))[2],
+                            ];
+                            run(
+                                app,
+                                ctx,
+                                "studio.setObject",
+                                json!({"layer": st.layer, "effect": st.effect, "object": uid, "rotation": rotation, "merge": format!("studio-rotate-{uid}")}),
+                            );
                         }
-                        run(
-                            app,
-                            ctx,
-                            "studio.setObject",
-                            json!({"layer": st.layer, "effect": st.effect, "object": uid, "position": p, "merge": format!("studio-move-{uid}")}),
-                        );
+                        2 => {
+                            let s0 = arr3(o.get("scale"));
+                            let f = (1.0 + f64::from(-d.y) * 0.005).clamp(0.05, 20.0);
+                            let scale = [s0[0] * f, s0[1] * f, s0[2] * f];
+                            run(
+                                app,
+                                ctx,
+                                "studio.setObject",
+                                json!({"layer": st.layer, "effect": st.effect, "object": uid, "scale": scale, "merge": format!("studio-scale-{uid}")}),
+                            );
+                        }
+                        _ => {
+                            let p0 = arr3(o.get("position"));
+                            let mut p = [0.0; 3];
+                            for k in 0..3 {
+                                let nudge = right[k] * f64::from(d.x) * wpp + down[k] * f64::from(d.y) * wpp;
+                                let depth = if shift { forward[k] * f64::from(d.y) * wpp } else { 0.0 };
+                                p[k] = p0[k] + nudge + depth;
+                            }
+                            run(
+                                app,
+                                ctx,
+                                "studio.setObject",
+                                json!({"layer": st.layer, "effect": st.effect, "object": uid, "position": p, "merge": format!("studio-move-{uid}")}),
+                            );
+                        }
                     }
                 }
+            } else {
+                // Orbit.
+                st.yaw -= f64::from(d.x) * 0.4;
+                st.pitch = (st.pitch + f64::from(d.y) * 0.3).clamp(-89.0, 89.0);
             }
         }
     }

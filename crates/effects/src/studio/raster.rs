@@ -218,13 +218,31 @@ pub fn render(scene: &Scene, camera: &Camera, screen: &Screen, w: u32, h: u32, o
 /// Draw the editor's grid: lines on the `z = 0` plane, only into pixels nothing was drawn on (so
 /// it reads as the ground grid behind the scene without touching the objects).
 fn draw_grid(out: &mut [[f32; 4]], camera: &Camera, screen: &Screen, (w, h): (usize, usize)) {
-    let step = 100.0;
+    // Adaptive step so the grid stays usable at different zoom levels.
+    let sp = screen.scale.max(1e-6);
+    let mut step = 100.0f64;
+    while step * sp < 40.0 {
+        step *= 10.0;
+    }
+    while step * sp > 400.0 {
+        step /= 10.0;
+    }
     let n = 30;
-    let mut line = |a: V3, b: V3, bright: bool| {
+    let e = f64::from(n) * step;
+    // axis: 0 = none, 1 = X axis (red), 2 = Z axis (blue)
+    let mut line = |a: V3, b: V3, _bright: bool, axis: u8| {
         let Some((a, b)) = clip_line(camera, a, b) else { return };
         let px = |p: V3| camera.project(p).map(|(s, _)| [s[0] * screen.scale + screen.offset[0], s[1] * screen.scale + screen.offset[1]]);
         let (Some(pa), Some(pb)) = (px(a), px(b)) else { return };
-        let (g, al) = if bright { (0.72f32, 0.45f32) } else { (0.45, 0.28) };
+        let (r, g, bcol, al) = if axis == 1 {
+            (0.95f32, 0.35f32, 0.35f32, 0.75f32)
+        } else if axis == 2 {
+            (0.35f32, 0.55f32, 0.95f32, 0.75f32)
+        } else if _bright {
+            (0.75f32, 0.75f32, 0.78f32, 0.55f32)
+        } else {
+            (0.40f32, 0.40f32, 0.42f32, 0.35f32)
+        };
         let dx = pb[0] - pa[0];
         let dy = pb[1] - pa[1];
         let steps = dx.abs().max(dy.abs()).ceil().clamp(1.0, 8192.0) as usize;
@@ -239,14 +257,16 @@ fn draw_grid(out: &mut [[f32; 4]], camera: &Camera, screen: &Screen, (w, h): (us
             if out[idx][3] > 0.0 {
                 continue;
             }
-            out[idx] = [g * al, g * al, g * al, al];
+            out[idx] = [r * al, g * al, bcol * al, al];
         }
     };
     for k in -n..=n {
         let t = f64::from(k) * step;
-        let e = f64::from(n) * step;
-        line([t, -e, 0.0], [t, e, 0.0], k == 0);
-        line([-e, t, 0.0], [e, t, 0.0], k == 0);
+        let bright = k == 0;
+        // Lines of constant X (vertical in screen): X-axis colour when k == 0.
+        line([t, -e, 0.0], [t, e, 0.0], bright, if k == 0 { 1 } else { 0 });
+        // Lines of constant Y (horizontal in screen): Z-axis colour when k == 0.
+        line([-e, t, 0.0], [e, t, 0.0], bright, if k == 0 { 2 } else { 0 });
     }
 }
 
