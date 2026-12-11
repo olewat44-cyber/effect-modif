@@ -101,7 +101,7 @@ impl Camera {
         if self.ortho {
             return Some(([x + self.offset[0], y + self.offset[1]], w));
         }
-        if !(w > 1e-6) {
+        if w <= 1e-6 || w.is_nan() {
             return None;
         }
         Some(([x / w + self.offset[0], y / w + self.offset[1]], w))
@@ -173,7 +173,7 @@ pub fn render(scene: &Scene, camera: &Camera, screen: &Screen, w: u32, h: u32, o
         draw.push((mesh, mat, at));
     }
     for (mesh, mat, at) in &draw {
-        for t in mesh.idx.chunks_exact(3) {
+        for t in mesh.idx.as_chunks::<3>().0 {
             let (a, b, c) = (verts[at + t[0] as usize], verts[at + t[1] as usize], verts[at + t[2] as usize]);
             draw_triangle(&[a, b, c], mat, camera, screen, &mut color, &mut depth, &mut cover, &mut ids, (w, h), aa, opts);
         }
@@ -337,7 +337,7 @@ fn raster(
     let mut inv_w = [0.0f64; 3];
     for i in 0..3 {
         let wv = camera.depth(vs[i].p);
-        if !camera.ortho && !(wv > 1e-6) {
+        if !camera.ortho && (wv <= 1e-6 || wv.is_nan()) {
             return;
         }
         let x = camera.m[0][0] * vs[i].p[0] + camera.m[0][1] * vs[i].p[1] + camera.m[0][2] * vs[i].p[2] + camera.m[0][3];
@@ -378,7 +378,7 @@ fn raster(
                         continue;
                     }
                     let iw = b0 * inv_w[0] + b1 * inv_w[1] + b2 * inv_w[2];
-                    if !(iw > 0.0) {
+                    if iw <= 0.0 || iw.is_nan() {
                         continue;
                     }
                     let di = (py * w + px) * aa * aa + si * aa + sj;

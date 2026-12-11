@@ -438,7 +438,7 @@ fn scene_info(s: &mut Session, p: &Value) -> Result<Value> {
     let g = layer.props.find_group(fx_uid).ok_or_else(|| bad(CMD, "the 3D Studio effect is gone"))?;
     let params = effectcraft_effects::flatten_params(g, &mut |pr| ctx.value(&layer, pr));
     let scene = scene::parse(&params);
-    let (w, h) = effectcraft_render::effect_bounds(&s.project, &comp, &layer).0;
+    let [w, h] = effectcraft_render::effect_bounds(&s.project, &comp, &layer).0;
     let objects: Vec<Value> = scene
         .objects
         .iter()
@@ -562,7 +562,7 @@ pub fn preview(s: &Session, r: &PreviewRequest) -> Option<(Vec<u8>, Vec<u32>)> {
         effectcraft_effects::flatten_params(g, &mut |pr| ctx.value(&layer, pr))
     };
     let scene = scene::parse(&params);
-    let (lw, lh) = effectcraft_render::effect_bounds(&s.project, &comp, &layer).0;
+    let [lw, lh] = effectcraft_render::effect_bounds(&s.project, &comp, &layer).0;
     let (lw, lh) = (lw.max(1.0), lh.max(1.0));
     let camera = if r.comp_camera {
         let ctx = effectcraft_render::EvalCtx::new(&s.project, cid, &comp, t);
