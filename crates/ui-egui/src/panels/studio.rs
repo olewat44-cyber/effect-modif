@@ -198,7 +198,7 @@ pub fn show(app: &mut EffectcraftApp, ctx: &egui::Context) {
     let t = app.tokens;
     let mut done = false;
     // Keep the editor inside the available display area.
-    let screen = ctx.screen_rect();
+    let screen = ctx.content_rect();
     let max_w = (screen.width() - 40.0).max(760.0);
     let max_h = (screen.height() - 40.0).max(480.0);
     egui::Window::new(tr("3D Studio"))
@@ -468,11 +468,11 @@ fn viewport(app: &mut EffectcraftApp, ctx: &egui::Context, ui: &mut egui::Ui, t:
         } else {
             false
         };
-        ctx.data_mut(|d| d.insert_temp(egui::Id::new("studio-drag-on-selected"), started_on_selected));
+        ctx.data_mut(|d| d.insert_temp(egui::Id::unique("studio-drag-on-selected"), started_on_selected));
     }
-    let hit_selected = ctx.data(|d| d.get_temp::<bool>(egui::Id::new("studio-drag-on-selected"))).unwrap_or(false);
+    let hit_selected = ctx.data(|d| d.get_temp::<bool>(egui::Id::unique("studio-drag-on-selected"))).unwrap_or(false);
     if !resp.dragged() {
-        ctx.data_mut(|d| d.remove::<bool>(egui::Id::new("studio-drag-on-selected")));
+        ctx.data_mut(|d| d.remove::<bool>(egui::Id::unique("studio-drag-on-selected")));
     }
     if resp.dragged_by(egui::PointerButton::Primary) {
         let d = resp.drag_delta();
