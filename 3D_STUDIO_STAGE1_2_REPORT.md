@@ -54,3 +54,7 @@ Scope: Viewport navigation, coordinate system consistency, axis indicator, grid 
 - Cloud compilation was not run; local builds are not permitted.
 - Manual testing is required to confirm orbit feel, grid visibility and indicator rotation.
 - No claim of verified runtime behaviour or performance is made.
+
+## 8. Build fix (crate path)
+
+- `crates/ui-egui/src/panels/studio.rs` line 558 referenced `effectcraft_effects::studio::view_camera`, but `effectcraft-ui-egui` does not depend on `effectcraft-effects`. The function is owned by `effectcraft-effects` and re-exported through `effectcraft-engine` as `effectcraft_engine::effects`. The call now uses `effectcraft_engine::effects::studio::view_camera`, the same path the rest of the file uses for `effectcraft_engine::effects::studio::ID`. No dependency was added and the function was not duplicated.

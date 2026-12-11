@@ -555,7 +555,7 @@ fn viewport(app: &mut EffectcraftApp, ctx: &egui::Context, ui: &mut egui::Ui, t:
     // composition camera. Positive ends are marked with a dot and a label so the
     // positive and negative directions stay distinguishable.
     let axis_center = rect.left_top() + vec2(24.0, 24.0);
-    let cam = effectcraft_effects::studio::view_camera(st.yaw, st.pitch, st.distance, [0.0, 0.0, 0.0], 100.0, 100.0, st.ortho);
+    let cam = effectcraft_engine::effects::studio::view_camera(st.yaw, st.pitch, st.distance, [0.0, 0.0, 0.0], 100.0, 100.0, st.ortho);
     let norm3 = |v: [f64; 3]| -> [f64; 3] {
         let l = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
         if l > 1e-12 { [v[0] / l, v[1] / l, v[2] / l] } else { [0.0, 0.0, 1.0] }
