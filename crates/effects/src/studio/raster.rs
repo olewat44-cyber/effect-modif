@@ -8,6 +8,8 @@
 //! camera reaches an effect in (`EffectHost::comp_scene`). A preview camera of the editor is
 //! built in the same form, so the final render and the editor preview share one rasteriser.
 
+use std::sync::{Arc, Mutex};
+
 use super::math::{self, V3};
 use super::mesh;
 use super::scene::{Material, Scene};
@@ -128,11 +130,14 @@ pub struct Options {
     /// Draw the viewport grid on the `y = 0` ground plane (an editor aid; the final render leaves it
     /// off).
     pub grid: bool,
+    /// Interaction preview: use a cheaper shading model (no specular) so the viewport stays
+    /// responsive at full resolution. Never set for the final render.
+    pub fast_shading: bool,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Options { aa: 1, background: None, ambient: 0.25, light: [0.4, -0.6, -0.7], light_intensity: 1.0, grid: false }
+        Options { aa: 1, background: None, ambient: 0.25, light: [0.4, -0.6, -0.7], light_intensity: 1.0, grid: false, fast_shading: false }
     }
 }
 
@@ -165,6 +170,12 @@ pub fn render(scene: &Scene, camera: &Camera, screen: &Screen, w: u32, h: u32, o
         }
         let world = scene.world_matrix(object);
         let mesh = mesh::mesh_for(object.kind, &object.params);
+        // Skip objects whose model-space bounds are completely outside the viewport. The test is
+        // conservative: any corner behind the camera keeps the object, so nothing near an edge
+        // or behind the near plane is dropped.
+        if culled(camera, &world, mesh.min, mesh.max, screen, (w, h)) {
+            continue;
+        }
         let mat = scene.material_for(object);
         let at = verts.len();
         for (p, n) in mesh.pos.iter().zip(mesh.nrm.iter()) {
@@ -215,6 +226,60 @@ pub fn render(scene: &Scene, camera: &Camera, screen: &Screen, w: u32, h: u32, o
     (out, ids)
 }
 
+/// True when every model-space bound corner projects outside the viewport. Any corner behind
+/// the camera returns false (keep), so the test never hides a partially visible object.
+fn culled(camera: &Camera, world: &math::M4, min: V3, max: V3, screen: &Screen, (w, h): (usize, usize)) -> bool {
+    let mut min_x = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    for i in 0..8 {
+        let c = [if i & 1 == 0 { min[0] } else { max[0] }, if i & 2 == 0 { min[1] } else { max[1] }, if i & 4 == 0 { min[2] } else { max[2] }];
+        // A corner behind the camera means the bounding box may still cross the near plane.
+        let Some((s, _)) = camera.project(math::apply(world, c)) else { return false };
+        let x = s[0] * screen.scale + screen.offset[0];
+        let y = s[1] * screen.scale + screen.offset[1];
+        min_x = min_x.min(x);
+        max_x = max_x.max(x);
+        min_y = min_y.min(y);
+        max_y = max_y.max(y);
+    }
+    max_x < 0.0 || min_x > w as f64 || max_y < 0.0 || min_y > h as f64
+}
+
+/// Cached world-space grid segments for one step size. The set only changes when the adaptive
+/// step changes (zoom), so orbit and pan reuse it instead of rebuilding the lines each frame.
+static GRID_CACHE: Mutex<Option<(u64, Arc<Vec<(V3, V3, bool, u8)>>)>> = Mutex::new(None);
+
+/// The grid's line segments (start, end, major, axis) for `step`. `axis` is 0 = none, 1 = X axis
+/// (red), 2 = Z axis (blue).
+fn grid_segments(step: f64) -> Arc<Vec<(V3, V3, bool, u8)>> {
+    let key = step.to_bits();
+    if let Ok(c) = GRID_CACHE.lock()
+        && let Some((k, segs)) = c.as_ref()
+        && *k == key
+    {
+        return segs.clone();
+    }
+    let n = 30;
+    let e = f64::from(n) * step;
+    let mut segs = Vec::with_capacity((2 * n as usize + 1) * 2);
+    for k in -n..=n {
+        let t = f64::from(k) * step;
+        // Major lines every fifth step stay visible; the two centre axes are the brightest.
+        let major = k == 0 || k % 5 == 0;
+        // Ground plane is Y = 0 (X-Z plane). Lines of constant X vary Z (X axis = red when k == 0).
+        segs.push(([t, 0.0, -e], [t, 0.0, e], major, if k == 0 { 1 } else { 0 }));
+        // Lines of constant Z vary X (Z axis = blue when k == 0).
+        segs.push(([-e, 0.0, t], [e, 0.0, t], major, if k == 0 { 2 } else { 0 }));
+    }
+    let segs = Arc::new(segs);
+    if let Ok(mut c) = GRID_CACHE.lock() {
+        *c = Some((key, segs.clone()));
+    }
+    segs
+}
+
 /// Draw the editor's grid: lines on the `y = 0` ground plane, only into pixels nothing was drawn on (so
 /// it reads as the ground grid behind the scene without touching the objects).
 fn draw_grid(out: &mut [[f32; 4]], camera: &Camera, screen: &Screen, (w, h): (usize, usize)) {
@@ -227,8 +292,6 @@ fn draw_grid(out: &mut [[f32; 4]], camera: &Camera, screen: &Screen, (w, h): (us
     while step * sp > 400.0 {
         step /= 10.0;
     }
-    let n = 30;
-    let e = f64::from(n) * step;
     // axis: 0 = none, 1 = X axis (red), 2 = Z axis (blue)
     let mut line = |a: V3, b: V3, major: bool, axis: u8| {
         let Some((a, b)) = clip_line(camera, a, b) else { return };
@@ -260,14 +323,8 @@ fn draw_grid(out: &mut [[f32; 4]], camera: &Camera, screen: &Screen, (w, h): (us
             out[idx] = [r * al, g * al, bcol * al, al];
         }
     };
-    for k in -n..=n {
-        let t = f64::from(k) * step;
-        // Major lines every fifth step stay visible; the two centre axes are the brightest.
-        let major = k == 0 || k % 5 == 0;
-        // Ground plane is Y = 0 (X-Z plane). Lines of constant X vary Z (X axis = red when k == 0).
-        line([t, 0.0, -e], [t, 0.0, e], major, if k == 0 { 1 } else { 0 });
-        // Lines of constant Z vary X (Z axis = blue when k == 0).
-        line([-e, 0.0, t], [e, 0.0, t], major, if k == 0 { 2 } else { 0 });
+    for (a, b, major, axis) in grid_segments(step).iter().copied() {
+        line(a, b, major, axis);
     }
 }
 
@@ -457,6 +514,21 @@ fn shade(mat: &Material, p: V3, n: V3, eye: V3, opts: &Options) -> [f64; 3] {
     }
     let l = opts.light;
     let ndl = math::dot(nn, l).max(0.0);
+    let up = math::dot(nn, [0.0, -1.0, 0.0]).max(0.0);
+    // Interaction preview: Lambert diffuse plus ambient and emission only. This skips the GGX /
+    // Smith / Schlick specular, the most expensive part per sample, but keeps every object and
+    // the grid visible. The full model returns after the drag ends.
+    if opts.fast_shading {
+        let mut out = [0.0f64; 3];
+        for ch in 0..3 {
+            let diffuse = base[ch] / std::f64::consts::PI;
+            let key = diffuse * ndl * opts.light_intensity;
+            let ambient = opts.ambient * base[ch] * (0.55 + 0.45 * up);
+            let emission = if mat.emission_strength > 0.0 { math::srgb_to_linear(mat.emission[ch]) * mat.emission_strength } else { 0.0 };
+            out[ch] = (key + ambient + emission).clamp(0.0, 1.0);
+        }
+        return out;
+    }
     let ndv = math::dot(nn, v).max(1e-3);
     let h = math::norm(math::add(l, v));
     let ndh = math::dot(nn, h).max(0.0);

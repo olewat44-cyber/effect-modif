@@ -71,6 +71,9 @@ pub struct Mesh {
     pub pos: Vec<V3>,
     pub nrm: Vec<V3>,
     pub idx: Vec<u32>,
+    /// Axis-aligned bounds in model space, filled by [`mesh`]; used for camera culling.
+    pub min: V3,
+    pub max: V3,
 }
 
 impl Mesh {
@@ -236,6 +239,17 @@ pub fn mesh(kind: Kind, pr: &Params) -> Mesh {
                         m.tri(c, p1, p0);
                     }
                 }
+            }
+        }
+    }
+    // Model-space bounds for the renderer's camera culling (built once per cached mesh).
+    if let Some(first) = m.pos.first() {
+        m.min = *first;
+        m.max = *first;
+        for p in &m.pos[1..] {
+            for k in 0..3 {
+                m.min[k] = m.min[k].min(p[k]);
+                m.max[k] = m.max[k].max(p[k]);
             }
         }
     }

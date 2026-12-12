@@ -147,7 +147,15 @@ fn world_per_pixel(distance: f64, viewport_h: f32) -> f64 {
 }
 
 /// Render (or reuse) the viewport preview. Returns the texture and object ids.
-fn preview(app: &EffectcraftApp, ctx: &egui::Context, st: &StudioState, w: u32, h: u32, aa: u32) -> Option<(egui::TextureHandle, Vec<u32>)> {
+fn preview(
+    app: &EffectcraftApp,
+    ctx: &egui::Context,
+    st: &StudioState,
+    w: u32,
+    h: u32,
+    aa: u32,
+    fast_shading: bool,
+) -> Option<(egui::TextureHandle, Vec<u32>)> {
     let mut hs = DefaultHasher::new();
     app.session.revision.hash(&mut hs);
     st.layer.hash(&mut hs);
@@ -164,6 +172,7 @@ fn preview(app: &EffectcraftApp, ctx: &egui::Context, st: &StudioState, w: u32, 
     w.hash(&mut hs);
     h.hash(&mut hs);
     aa.hash(&mut hs);
+    fast_shading.hash(&mut hs);
     let key = hs.finish();
     if let Some(c) = ctx.data(|d| d.get_temp::<CachedPreview>(preview_id()))
         && c.key == key
@@ -183,6 +192,7 @@ fn preview(app: &EffectcraftApp, ctx: &egui::Context, st: &StudioState, w: u32, 
         target: st.target,
         ortho: st.ortho,
         grid: st.grid,
+        fast_shading,
     };
     let (bytes, ids) = effectcraft_engine::commands::studio::preview(&app.session, &req)?;
     let img = egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &bytes);
@@ -365,12 +375,13 @@ fn viewport(app: &mut EffectcraftApp, ctx: &egui::Context, ui: &mut egui::Ui, t:
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click_and_drag());
     ui.painter().rect_filled(rect, 2.0, Color32::from_rgb(0x20, 0x20, 0x22));
     let scroll = if resp.hovered() { ui.input(|i| i.smooth_scroll_delta.y) } else { 0.0 };
+    // The viewport always renders at its full size. Interaction only lowers the shading cost,
+    // never the resolution, so grid lines and object edges stay sharp during orbit, pan and zoom.
     let interacting = resp.dragged() || scroll.abs() > 0.0;
     let w = (rect.width().max(16.0) as u32).min(960);
     let h = (rect.height().max(16.0) as u32).min(720);
-    let (rw, rh) = if interacting { ((w / 2).max(16), (h / 2).max(16)) } else { (w, h) };
     let aa = 1;
-    let Some((tex, ids)) = preview(app, ctx, st, rw, rh, aa) else {
+    let Some((tex, ids)) = preview(app, ctx, st, w, h, aa, interacting) else {
         ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, tr("Nothing to preview"), Tokens::ui(12.0), t.text_dim);
         return;
     };
@@ -385,12 +396,12 @@ fn viewport(app: &mut EffectcraftApp, ctx: &egui::Context, ui: &mut egui::Ui, t:
     );
     // Picking.
     let pick_at = |p: egui::Pos2| -> Option<u64> {
-        let x = ((p.x - img_rect.min.x) / img_rect.width() * rw as f32).floor();
-        let y = ((p.y - img_rect.min.y) / img_rect.height() * rh as f32).floor();
-        if x < 0.0 || y < 0.0 || x >= rw as f32 || y >= rh as f32 {
+        let x = ((p.x - img_rect.min.x) / img_rect.width() * w as f32).floor();
+        let y = ((p.y - img_rect.min.y) / img_rect.height() * h as f32).floor();
+        if x < 0.0 || y < 0.0 || x >= w as f32 || y >= h as f32 {
             return None;
         }
-        let id = ids.get(y as usize * rw as usize + x as usize).copied().unwrap_or(0);
+        let id = ids.get(y as usize * w as usize + x as usize).copied().unwrap_or(0);
         (id > 0).then_some(u64::from(id))
     };
     // Orbit / pan with the right and middle buttons.

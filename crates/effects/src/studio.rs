@@ -122,6 +122,7 @@ fn render(ctx: &EffectCtx, buf: Buf) -> Buf {
         light: scene.settings.light,
         light_intensity: scene.settings.light_intensity,
         grid: false,
+        fast_shading: false,
     };
     let (px, _ids) = raster::render(&scene, &camera, &screen, iw, ih, &opts);
     let mut img = Image::new(bw, bh);
@@ -157,7 +158,7 @@ pub struct Preview {
 
 /// Render a preview of `scene` through `camera`, `screen`-mapped to `w` × `h`.
 #[allow(clippy::too_many_arguments)]
-pub fn preview(scene: &Scene, camera: &raster::Camera, screen: &raster::Screen, w: u32, h: u32, aa: u32, grid: bool) -> Preview {
+pub fn preview(scene: &Scene, camera: &raster::Camera, screen: &raster::Screen, w: u32, h: u32, aa: u32, grid: bool, fast_shading: bool) -> Preview {
     let opts = raster::Options {
         aa,
         background: scene.settings.background,
@@ -165,6 +166,7 @@ pub fn preview(scene: &Scene, camera: &raster::Camera, screen: &raster::Screen, 
         light: scene.settings.light,
         light_intensity: scene.settings.light_intensity,
         grid,
+        fast_shading,
     };
     let (px, ids) = raster::render(scene, camera, screen, w, h, &opts);
     Preview { width: w, height: h, px, ids }
@@ -197,7 +199,7 @@ mod tests {
     #[test]
     fn an_empty_scene_renders_nothing() {
         let cam = raster::Camera::perspective([0.0, 0.0, -500.0], [0.0, 0.0, 0.0], 50.0, 100.0, 100.0);
-        let p = preview(&Scene::default(), &cam, &raster::Screen { scale: 1.0, offset: [0.0, 0.0] }, 16, 16, 1, false);
+        let p = preview(&Scene::default(), &cam, &raster::Screen { scale: 1.0, offset: [0.0, 0.0] }, 16, 16, 1, false, false);
         assert_eq!(p.px.len(), 256);
         assert!(p.px.iter().all(|c| c[3] == 0.0));
     }

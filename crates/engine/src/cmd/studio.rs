@@ -519,6 +519,8 @@ pub struct PreviewRequest {
     pub ortho: bool,
     /// Draw the viewport grid (an editor aid; never in the final render).
     pub grid: bool,
+    /// Interaction preview: cheaper shading at full resolution (never the final render).
+    pub fast_shading: bool,
 }
 
 impl Default for PreviewRequest {
@@ -536,6 +538,7 @@ impl Default for PreviewRequest {
             target: [0.0; 3],
             ortho: false,
             grid: true,
+            fast_shading: false,
         }
     }
 }
@@ -581,7 +584,7 @@ pub fn preview(s: &Session, r: &PreviewRequest) -> Option<(Vec<u8>, Vec<u32>)> {
     let (w, h) = (r.width.clamp(16, 4096), r.height.clamp(16, 4096));
     let scale = (f64::from(w) / lw).min(f64::from(h) / lh);
     let screen = studio::raster::Screen { scale, offset: [(f64::from(w) - lw * scale) * 0.5, (f64::from(h) - lh * scale) * 0.5] };
-    let p = studio::preview(&scene, &camera, &screen, w, h, r.aa, r.grid);
+    let p = studio::preview(&scene, &camera, &screen, w, h, r.aa, r.grid, r.fast_shading);
     Some((studio::preview_rgba(&p), p.ids))
 }
 
