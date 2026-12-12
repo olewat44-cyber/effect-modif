@@ -583,55 +583,149 @@ impl Default for PreviewRequest {
     }
 }
 
-/// The composition camera in the effect's pixel space, as `EffectHost::comp_scene` builds it:
-/// the comp camera's view of the layer brought back through the inverse of how the layer
-/// composites. `None` when the layer has no invertible transform.
-fn comp_camera(ctx: &effectcraft_render::EvalCtx, layer: &effectcraft_project::Layer) -> Option<[[f64; 4]; 3]> {
+/// The composition camera in the effect's pixel space, as `EffectHost::comp_scene` builds it and
+/// [`effectcraft_effects::CompScene::rebased`] moves it into effect space: the comp camera's view
+/// of the layer brought back through the inverse of how the layer composites.
+///
+/// `None` when the result cannot draw the layer plane: no invertible layer transform, a matrix
+/// with no finite values, an orthographic comp camera (its W row is constant, so it carries no
+/// depth for the rasteriser) or a camera that does not look at the layer plane. The editor then
+/// shows its own view instead of an empty picture.
+fn comp_camera(ctx: &effectcraft_render::EvalCtx, layer: &effectcraft_project::Layer, size: [f64; 2], origin: [f64; 2]) -> Option<studio::raster::Camera> {
     let world = ctx.world_matrix(layer);
     let (cam, _, _) = ctx.camera();
     let p = (cam * world).0;
     let back = ctx.layer_to_comp(layer).0.inverse()?.0;
     let rows = [p[0], p[1], p[3]];
-    Some(std::array::from_fn(|i| std::array::from_fn(|j| (0..3).map(|k| back[i][k] * rows[k][j]).sum())))
+    let mut m: [[f64; 4]; 3] = std::array::from_fn(|i| std::array::from_fn(|j| (0..3).map(|k| back[i][k] * rows[k][j]).sum()));
+    // Effect space starts at the effect's origin, not at the layer's: a shape, text or adjustment
+    // layer's effect bounds begin half a comp above and left of the layer's own origin. Without
+    // this the camera views a scene that is shifted by that origin.
+    if origin != [0.0; 2] {
+        for row in m.iter_mut() {
+            row[3] += row[0] * origin[0] + row[1] * origin[1];
+        }
+        let w = m[2];
+        for (row, o) in m.iter_mut().zip(origin) {
+            for (v, wv) in row.iter_mut().zip(w) {
+                *v -= o * wv;
+            }
+        }
+    }
+    if m.iter().flatten().any(|v| !v.is_finite()) {
+        return None;
+    }
+    // An orthographic camera has a constant W: the rasteriser would compare every sample against
+    // the same depth and keep only the first triangle.
+    if m[2][0].abs() < 1e-12 && m[2][1].abs() < 1e-12 && m[2][2].abs() < 1e-12 {
+        return None;
+    }
+    let camera = studio::raster::Camera::from_comp(&m);
+    let centre = [size[0] * 0.5, size[1] * 0.5, 0.0];
+    let w = camera.m[2][0] * centre[0] + camera.m[2][1] * centre[1] + camera.m[2][2] * centre[2] + camera.m[2][3];
+    (w > 1e-3).then_some(camera)
 }
 
-/// Render the editor's preview: RGBA bytes and the 1-based object index per pixel (0 = nothing).
-/// `None` when the layer or effect is gone. Everything is computed on the calling thread; the
-/// editor caches the result until the project or the camera changes.
-pub fn preview(s: &Session, r: &PreviewRequest) -> Option<(Vec<u8>, Vec<u32>)> {
+/// The editor's own orbit camera, framing `target` (the layer centre when the editor asks for the
+/// default) through the layer's pixel frame.
+fn editor_camera(r: &PreviewRequest, lw: f64, lh: f64) -> studio::raster::Camera {
+    let target = if r.target == [0.0; 3] { [lw * 0.5, lh * 0.5, 0.0] } else { r.target };
+    studio::view_camera(r.yaw, r.pitch, r.distance, target, lw, lh, r.ortho)
+}
+
+/// The parsed scene of the last preview, kept between previews: a camera move does not change the
+/// scene, and flattening every property and parsing it again cost time on every orbit frame.
+struct SceneCache {
+    /// layer, effect, project revision, time.
+    key: (u64, u64, u64, i64),
+    scene: scene::Scene,
+}
+
+thread_local! {
+    static PARSED: std::cell::RefCell<Option<SceneCache>> = std::cell::RefCell::new(None);
+}
+
+/// How a preview's scene space maps into the preview image: the rasteriser's camera and the
+/// effect-space → image mapping. The editor places the transform gizmo with it, on the same image
+/// the rasteriser drew.
+#[derive(Clone, Copy, Debug)]
+pub struct View {
+    /// Rows X, Y, W, as [`studio::raster::Camera`].
+    pub m: [[f64; 4]; 3],
+    pub offset: [f64; 2],
+    pub ortho: bool,
+    /// Effect-space pixels → image pixels.
+    pub scale: f64,
+    pub shift: [f64; 2],
+}
+
+impl View {
+    /// Where a scene point lands in the preview image (pixels); `None` behind a perspective
+    /// camera or for a non-finite point.
+    pub fn project(&self, p: [f64; 3]) -> Option<[f64; 2]> {
+        let dot = |r: [f64; 4]| r[0] * p[0] + r[1] * p[1] + r[2] * p[2] + r[3];
+        let (x, y, w) = (dot(self.m[0]), dot(self.m[1]), dot(self.m[2]));
+        let (x, y) = if self.ortho {
+            (x, y)
+        } else {
+            if !(w > 1e-6) || !w.is_finite() {
+                return None;
+            }
+            (x / w, y / w)
+        };
+        let sx = (x + self.offset[0]) * self.scale + self.shift[0];
+        let sy = (y + self.offset[1]) * self.scale + self.shift[1];
+        (sx.is_finite() && sy.is_finite()).then_some([sx, sy])
+    }
+}
+
+/// Render the editor's preview: RGBA bytes, the 1-based object index per pixel (0 = nothing) and
+/// the [`View`] the rasteriser used. `None` when the layer or effect is gone. Everything is
+/// computed on the calling thread; the editor caches the result until the project or the camera
+/// changes.
+///
+/// The parsed scene is cached by `(layer, effect, revision, time)`, so an orbit, pan or zoom reuses
+/// it: only a project edit or the playhead re-evaluates and re-parses the scene.
+pub fn preview(s: &Session, r: &PreviewRequest) -> Option<(Vec<u8>, Vec<u32>, View)> {
     let started = std::time::Instant::now();
     let cid = s.active_comp_id()?;
     let comp = s.project.comp(cid)?.clone();
     let layer = comp.layer(LayerId(r.layer))?.clone();
     let t = s.time_of(cid);
-    let g = layer.props.find_group(r.effect)?;
-    let params = {
-        let ctx = effectcraft_render::EvalCtx::new(&s.project, cid, &comp, t);
-        effectcraft_effects::flatten_params(g, &mut |pr| ctx.value(&layer, pr))
+    let key = (r.layer, r.effect, s.revision, t.0);
+    let reused = PARSED.with(|c| c.borrow_mut().take());
+    let entry = match reused {
+        Some(c) if c.key == key => c,
+        _ => {
+            let g = layer.props.find_group(r.effect)?;
+            let params = {
+                let ctx = effectcraft_render::EvalCtx::new(&s.project, cid, &comp, t);
+                effectcraft_effects::flatten_params(g, &mut |pr| ctx.value(&layer, pr))
+            };
+            SceneCache { key, scene: scene::parse(&params) }
+        }
     };
-    let scene = scene::parse(&params);
     let eval_us = studio::perf::ms(started);
     let cam_started = std::time::Instant::now();
-    let [lw, lh] = effectcraft_render::effect_bounds(&s.project, &comp, &layer).0;
+    let ([lw, lh], origin) = effectcraft_render::effect_bounds(&s.project, &comp, &layer);
     let (lw, lh) = (lw.max(1.0), lh.max(1.0));
     let camera = if r.comp_camera {
         let ctx = effectcraft_render::EvalCtx::new(&s.project, cid, &comp, t);
-        match comp_camera(&ctx, &layer) {
-            Some(m) => studio::raster::Camera::from_comp(&m),
-            None => studio::view_camera(r.yaw, r.pitch, r.distance, r.target, lw, lh, r.ortho),
-        }
+        comp_camera(&ctx, &layer, [lw, lh], origin).unwrap_or_else(|| editor_camera(r, lw, lh))
     } else {
-        let target = if r.target == [0.0; 3] { [lw * 0.5, lh * 0.5, 0.0] } else { r.target };
-        studio::view_camera(r.yaw, r.pitch, r.distance, target, lw, lh, r.ortho)
+        editor_camera(r, lw, lh)
     };
     let (w, h) = (r.width.clamp(16, 4096), r.height.clamp(16, 4096));
     let scale = (f64::from(w) / lw).min(f64::from(h) / lh);
-    let screen = studio::raster::Screen { scale, offset: [(f64::from(w) - lw * scale) * 0.5, (f64::from(h) - lh * scale) * 0.5] };
+    let shift = [(f64::from(w) - lw * scale) * 0.5, (f64::from(h) - lh * scale) * 0.5];
+    let screen = studio::raster::Screen { scale, offset: shift };
     let camera_us = studio::perf::ms(cam_started);
-    let p = studio::preview(&scene, &camera, &screen, w, h, r.aa, r.grid, r.fast_shading);
+    let p = studio::preview(&entry.scene, &camera, &screen, w, h, r.aa, r.grid, r.fast_shading);
     // The rasteriser published its own phases; add the two the engine owns.
     studio::perf::store(studio::perf::Stats { eval_us, camera_us, ..studio::perf::last() });
-    Some((studio::preview_rgba(&p), p.ids))
+    PARSED.with(|c| *c.borrow_mut() = Some(entry));
+    let view = View { m: camera.m, offset: camera.offset, ortho: camera.ortho, scale, shift };
+    Some((studio::preview_rgba(&p), p.ids, view))
 }
 
 pub fn specs() -> Vec<CommandSpec> {

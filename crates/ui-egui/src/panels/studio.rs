@@ -16,6 +16,7 @@ use serde_json::json;
 use crate::EffectcraftApp;
 use crate::i18n::tr;
 use crate::theme::Tokens;
+use effectcraft_engine::commands::studio::View;
 
 /// Shapes offered by Add Object.
 const SHAPES: [&str; 6] = ["Cube", "Sphere", "Plane", "Cylinder", "Cone", "Torus"];
@@ -41,6 +42,10 @@ struct StudioState {
     target: [f64; 3],
     grid: bool,
     shape: u32,
+    /// Viewport only: the outliner and the properties are hidden.
+    fullscreen: bool,
+    /// The camera has been framed on the scene once (the first time the editor opens on it).
+    framed: bool,
 }
 
 impl StudioState {
@@ -50,7 +55,9 @@ impl StudioState {
             effect,
             selection: vec![],
             mode: 0,
-            comp_camera: true,
+            // The editor opens on its own orbit camera: it always frames the scene, whatever the
+            // composition camera does. The composition camera is one click away.
+            comp_camera: false,
             ortho: false,
             yaw: 35.0,
             pitch: 20.0,
@@ -58,6 +65,8 @@ impl StudioState {
             target: [0.0; 3],
             grid: true,
             shape: 0,
+            fullscreen: false,
+            framed: false,
         }
     }
 }
@@ -69,6 +78,8 @@ struct CachedPreview {
     ids: Vec<u32>,
     /// How long the render and its upload took (milliseconds), shown under the viewport.
     ms: f32,
+    /// Scene space → image pixels, for the gizmo overlay.
+    view: View,
 }
 
 fn scene_cache_id() -> egui::Id {
@@ -178,7 +189,7 @@ fn preview(
     h: u32,
     aa: u32,
     fast_shading: bool,
-) -> Option<(egui::TextureHandle, Vec<u32>, f32)> {
+) -> Option<(egui::TextureHandle, Vec<u32>, f32, View)> {
     let mut hs = DefaultHasher::new();
     app.session.revision.hash(&mut hs);
     st.layer.hash(&mut hs);
@@ -200,7 +211,7 @@ fn preview(
     if let Some(c) = ctx.data(|d| d.get_temp::<CachedPreview>(preview_id()))
         && c.key == key
     {
-        return Some((c.tex, c.ids, c.ms));
+        return Some((c.tex, c.ids, c.ms, c.view));
     }
     let req = effectcraft_engine::commands::studio::PreviewRequest {
         layer: st.layer,
@@ -218,7 +229,7 @@ fn preview(
         fast_shading,
     };
     let started = std::time::Instant::now();
-    let (bytes, ids) = effectcraft_engine::commands::studio::preview(&app.session, &req)?;
+    let (bytes, ids, view) = effectcraft_engine::commands::studio::preview(&app.session, &req)?;
     let img = egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &bytes);
     // Upload into the texture the panel already holds: `load_texture` would create a new GPU
     // texture (and free the old one) every time the camera or the scene changes.
@@ -230,8 +241,8 @@ fn preview(
         None => ctx.load_texture("studio-preview", img, TextureOptions::LINEAR),
     };
     let ms = started.elapsed().as_secs_f64() as f32 * 1000.0;
-    ctx.data_mut(|d| d.insert_temp(preview_id(), CachedPreview { key, tex: tex.clone(), ids: ids.clone(), ms }));
-    Some((tex, ids, ms))
+    ctx.data_mut(|d| d.insert_temp(preview_id(), CachedPreview { key, tex: tex.clone(), ids: ids.clone(), ms, view }));
+    Some((tex, ids, ms, view))
 }
 
 /// Draw the editor window (called every frame by the app; does nothing when it is closed).
@@ -252,21 +263,44 @@ pub fn show(app: &mut EffectcraftApp, ctx: &egui::Context) {
         .resizable(true)
         .show(ctx, |ui| {
             done = toolbar(app, ctx, ui, &mut st);
+            // Escape leaves the fullscreen viewport (it does not close the window).
+            if st.fullscreen && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                st.fullscreen = false;
+            }
             ui.separator();
             // One scene evaluation per frame, shared by the outliner, the viewport and the
             // properties: it is the same scene, and evaluating it three times cost a frame.
             let scene = scene_info(app, ctx, &st);
-            ui.horizontal_top(|ui| {
-                outliner(app, ctx, ui, &t, &mut st, &scene);
-                ui.separator();
-                let avail = ui.available_size();
-                let outliner_w = 200.0_f32;
-                let right_w = 268.0_f32.min(avail.x * 0.34);
-                let view_w = (avail.x - outliner_w - right_w - 24.0).max(160.0);
-                viewport(app, ctx, ui, &t, &mut st, vec2(view_w, (avail.y - 34.0).max(120.0)), &scene);
-                ui.separator();
-                properties(app, ctx, ui, &t, &mut st, right_w, &scene);
-            });
+            // The first time the editor opens on a scene, frame it: the camera then sees the whole
+            // layer whatever its size, so an object at the layer centre is on screen at once.
+            if !st.framed {
+                let (lw, lh) = match scene.as_ref() {
+                    Ok(v) => (num(v, "width", 1920.0), num(v, "height", 1080.0)),
+                    Err(_) => (1920.0, 1080.0),
+                };
+                let (lw, lh) = (lw.max(16.0), lh.max(16.0));
+                st.target = [lw * 0.5, lh * 0.5, 0.0];
+                st.distance = (lw.max(lh) * 1.15).clamp(20.0, 200_000.0);
+                st.framed = true;
+            }
+            if st.fullscreen {
+                // The viewport takes the room: the outliner and the properties are hidden, the
+                // scene, the selection and the camera are untouched.
+                let size = ui.available_size();
+                viewport(app, ctx, ui, &t, &mut st, size, &scene);
+            } else {
+                ui.horizontal_top(|ui| {
+                    outliner(app, ctx, ui, &t, &mut st, &scene);
+                    ui.separator();
+                    let avail = ui.available_size();
+                    let outliner_w = 200.0_f32;
+                    let right_w = 268.0_f32.min(avail.x * 0.34);
+                    let view_w = (avail.x - outliner_w - right_w - 24.0).max(160.0);
+                    viewport(app, ctx, ui, &t, &mut st, vec2(view_w, (avail.y - 34.0).max(120.0)), &scene);
+                    ui.separator();
+                    properties(app, ctx, ui, &t, &mut st, right_w, &scene);
+                });
+            }
             ui.separator();
             ui.label(
                 egui::RichText::new(tr(
@@ -329,6 +363,11 @@ fn toolbar(app: &mut EffectcraftApp, ctx: &egui::Context, ui: &mut egui::Ui, st:
             st.comp_camera = false;
         }
         ui.checkbox(&mut st.grid, tr("Grid"));
+        // Fullscreen viewport: the outliner and the properties hide, the viewport takes the room.
+        let fs = if st.fullscreen { tr("Exit Fullscreen") } else { tr("Fullscreen") };
+        if ui.button(fs).on_hover_text(tr("Hide the outliner and the properties; Escape leaves it")).clicked() {
+            st.fullscreen = !st.fullscreen;
+        }
         ui.separator();
         if ui.button(tr("Add Material")).clicked() {
             run(app, ctx, "studio.addMaterial", json!({"layer": st.layer, "effect": st.effect}));
@@ -428,7 +467,7 @@ fn viewport(
     let w = (rect.width().max(16.0) as u32).min(960);
     let h = (rect.height().max(16.0) as u32).min(720);
     let aa = 1;
-    let Some((tex, ids, ms)) = preview(app, ctx, st, w, h, aa, interacting) else {
+    let Some((tex, ids, ms, view)) = preview(app, ctx, st, w, h, aa, interacting) else {
         ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, tr("Nothing to preview"), Tokens::ui(12.0), t.text_dim);
         return;
     };
@@ -455,6 +494,13 @@ fn viewport(
             t.text_dim,
         );
     }
+    // The transform gizmo: an editor overlay drawn with the painter, so it never reaches the
+    // preview image, the final render or an export. It appears only while one object is selected.
+    let gizmo = if st.selection.len() == 1 { scene.as_ref().ok().and_then(|s| gizmo_for(s, &view, st.selection[0], img_rect.min)) } else { None };
+    // The image is drawn one point per pixel, so a screen point off its corner is an image pixel.
+    let mode = st.mode;
+    let image_pos = |p: egui::Pos2| p - img_rect.min.to_vec2();
+    let gizmo_hit = |p: egui::Pos2| gizmo.as_ref().and_then(|g| g.hit(image_pos(p), mode));
     // Picking.
     let pick_at = |p: egui::Pos2| -> Option<u64> {
         let x = ((p.x - img_rect.min.x) / img_rect.width() * w as f32).floor();
@@ -493,6 +539,7 @@ fn viewport(
     }
     if resp.clicked()
         && let Some(pointer) = resp.interact_pointer_pos()
+        && gizmo_hit(pointer).is_none()
     {
         match pick_at(pointer) {
             Some(id) => {
@@ -519,28 +566,51 @@ fn viewport(
     // Latch whether this drag started on a selected object, so a transform keeps going even
     // when the pointer leaves the object during the drag.
     if resp.drag_started() {
-        let started_on_selected = if !st.selection.is_empty() {
-            resp.interact_pointer_pos()
-                .and_then(|p| pick_at(p))
-                .map(|id| {
-                    scene
-                        .as_ref()
-                        .ok()
-                        .and_then(|s| s.get("objects")?.as_array()?.get(id as usize - 1)?.get("object")?.as_u64())
-                        .map(|uid| st.selection.contains(&uid))
+        // A gizmo handle starts a transform drag; anything else starts the object drag or an orbit.
+        let grabbed = resp.interact_pointer_pos().and_then(|p| gizmo_hit(p));
+        match (grabbed, gizmo.as_ref()) {
+            (Some(axis), Some(g)) => {
+                let p = resp.interact_pointer_pos().unwrap_or(g.centre);
+                let angle = f64::from(p.y - g.centre.y).atan2(f64::from(p.x - g.centre.x));
+                ctx.data_mut(|d| d.insert_temp(gizmo_drag_id(), GizmoDrag { uid: g.uid, mode, axis, angle }));
+                ctx.data_mut(|d| d.insert_temp(egui::Id::unique("studio-drag-on-selected"), false));
+            }
+            _ => {
+                let started_on_selected = if !st.selection.is_empty() {
+                    resp.interact_pointer_pos()
+                        .and_then(|p| pick_at(p))
+                        .map(|id| {
+                            scene
+                                .as_ref()
+                                .ok()
+                                .and_then(|s| s.get("objects")?.as_array()?.get(id as usize - 1)?.get("object")?.as_u64())
+                                .map(|uid| st.selection.contains(&uid))
+                                .unwrap_or(false)
+                        })
                         .unwrap_or(false)
-                })
-                .unwrap_or(false)
-        } else {
-            false
-        };
-        ctx.data_mut(|d| d.insert_temp(egui::Id::unique("studio-drag-on-selected"), started_on_selected));
+                } else {
+                    false
+                };
+                ctx.data_mut(|d| d.insert_temp(egui::Id::unique("studio-drag-on-selected"), started_on_selected));
+            }
+        }
     }
     let hit_selected = ctx.data(|d| d.get_temp::<bool>(egui::Id::unique("studio-drag-on-selected"))).unwrap_or(false);
     if !resp.dragged() {
         ctx.data_mut(|d| d.remove::<bool>(egui::Id::unique("studio-drag-on-selected")));
     }
-    if resp.dragged_by(egui::PointerButton::Primary) {
+    // A gizmo drag owns the primary button until it ends: it must not orbit the camera too.
+    let gizmo_drag = ctx.data(|d| d.get_temp::<GizmoDrag>(gizmo_drag_id()));
+    if !resp.dragged() {
+        ctx.data_mut(|d| d.remove::<GizmoDrag>(gizmo_drag_id()));
+    }
+    if let Some(drag) = gizmo_drag
+        && resp.dragged_by(egui::PointerButton::Primary)
+        && let Some(g) = &gizmo
+    {
+        gizmo_transform(app, ctx, st, g, drag, resp.drag_delta(), resp.interact_pointer_pos());
+    }
+    if gizmo_drag.is_none() && resp.dragged_by(egui::PointerButton::Primary) {
         let d = resp.drag_delta();
         if d.length() > 0.0 {
             let hit_selected = hit_selected;
@@ -643,6 +713,225 @@ fn viewport(
         ui.painter().line_segment([axis_center, pos_end], egui::Stroke::new(1.5, color));
         ui.painter().circle_filled(pos_end, 2.5, color);
         ui.painter().text(pos_end + vec2(3.0, -3.0), egui::Align2::LEFT_BOTTOM, label, Tokens::ui(9.0), color);
+    }
+    // The gizmo itself, over the image: arms for Move and Scale, rings for Rotate. It is a painter
+    // overlay, so it is never part of the preview image or of any render.
+    if let Some(g) = &gizmo {
+        let painter = ui.painter();
+        if st.mode == 1 {
+            for i in 0..3 {
+                let pts = ring_points(g, i);
+                if pts.len() > 1 {
+                    let hot = gizmo_drag.is_some_and(|d| d.axis == i);
+                    painter.add(egui::Shape::line(pts, egui::Stroke::new(if hot { 3.5 } else { 1.8 }, gizmo_color(i))));
+                }
+            }
+        } else {
+            for i in 0..3 {
+                let Some(end) = g.end(i) else { continue };
+                let hot = gizmo_drag.is_some_and(|d| d.axis == i);
+                painter.line_segment([g.centre, end], egui::Stroke::new(if hot { 3.5 } else { 2.0 }, gizmo_color(i)));
+                painter.circle_filled(end, if hot { 6.0 } else { 5.0 }, gizmo_color(i));
+                painter.text(end + vec2(8.0, -8.0), egui::Align2::LEFT_BOTTOM, axis_label(i), Tokens::ui(10.0), gizmo_color(i));
+            }
+        }
+        painter.circle_filled(g.centre, 2.5, Color32::WHITE);
+    }
+}
+
+// ------------------------------------------------------------------ transform gizmo
+
+/// Screen length of a gizmo arm (image pixels): the gizmo keeps the same size at every zoom.
+const GIZMO_ARM: f32 = 90.0;
+/// How close the pointer must be to a handle to grab it (image pixels).
+const GIZMO_HIT: f32 = 9.0;
+/// The three scene axes, as unit vectors.
+const GIZMO_AXES: [[f64; 3]; 3] = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+
+/// Handle colour of an axis: X red, Y green, Z blue, as the axis indicator.
+fn gizmo_color(i: usize) -> Color32 {
+    match i {
+        0 => Color32::from_rgb(0xe0, 0x54, 0x54),
+        1 => Color32::from_rgb(0x62, 0xc8, 0x62),
+        _ => Color32::from_rgb(0x58, 0x94, 0xf0),
+    }
+}
+
+fn axis_label(i: usize) -> &'static str {
+    match i {
+        0 => "X",
+        1 => "Y",
+        _ => "Z",
+    }
+}
+
+fn gizmo_drag_id() -> egui::Id {
+    egui::Id::unique("studio-gizmo-drag")
+}
+
+/// A gizmo drag in progress: which object, which mode, which axis, and the pointer's angle around
+/// the object at the previous frame (for the rotate rings).
+#[derive(Clone, Copy)]
+struct GizmoDrag {
+    uid: u64,
+    mode: u32,
+    axis: usize,
+    angle: f64,
+}
+
+/// The transform gizmo of one object, in screen points.
+struct Gizmo {
+    uid: u64,
+    position: [f64; 3],
+    rotation: [f64; 3],
+    scale: [f64; 3],
+    centre: egui::Pos2,
+    /// Per axis: the screen direction of one scene pixel along it, and how many image pixels that
+    /// is. `None` when the axis points at the camera and has no screen direction.
+    axes: [Option<(egui::Vec2, f64)>; 3],
+    /// The preview view and the image's corner, for the rotate rings.
+    view: View,
+    origin: egui::Pos2,
+}
+
+impl Gizmo {
+    /// The screen position of an axis handle's end.
+    fn end(&self, axis: usize) -> Option<egui::Pos2> {
+        let (dir, _) = self.axes[axis]?;
+        Some(self.centre + dir * GIZMO_ARM)
+    }
+
+    /// Which handle is under `p` for `mode` (0 Move, 1 Rotate, 2 Scale).
+    fn hit(&self, p: egui::Pos2, mode: u32) -> Option<usize> {
+        let mut best: Option<(usize, f32)> = None;
+        for i in 0..3 {
+            let d = if mode == 1 {
+                let pts = ring_points(self, i);
+                if pts.len() < 2 {
+                    continue;
+                }
+                pts.windows(2).map(|w| dist_to_segment(p, w[0], w[1])).fold(f32::INFINITY, f32::min)
+            } else {
+                let Some(end) = self.end(i) else { continue };
+                dist_to_segment(p, self.centre, end)
+            };
+            if d <= GIZMO_HIT && best.is_none_or(|(_, bd)| d < bd) {
+                best = Some((i, d));
+            }
+        }
+        best.map(|(i, _)| i)
+    }
+}
+
+/// Distance from `p` to the segment `a`–`b`.
+fn dist_to_segment(p: egui::Pos2, a: egui::Pos2, b: egui::Pos2) -> f32 {
+    let ab = b - a;
+    let len2 = ab.length_sq();
+    if len2 <= 1e-9 {
+        return (p - a).length();
+    }
+    let t = ((p - a).dot(ab) / len2).clamp(0.0, 1.0);
+    (p - (a + ab * t)).length()
+}
+
+/// The gizmo of `uid` on the preview image; `origin` is the image's top-left corner. The gizmo sits
+/// on the object's own Position (its parent's rotation and scale are not applied).
+fn gizmo_for(scene: &serde_json::Value, view: &View, uid: u64, origin: egui::Pos2) -> Option<Gizmo> {
+    let objects = scene.get("objects")?.as_array()?;
+    let o = objects.iter().find(|o| o.get("object").and_then(serde_json::Value::as_u64) == Some(uid))?;
+    let position = arr3(o.get("position"));
+    let c = view.project(position)?;
+    let centre = origin + vec2(c[0] as f32, c[1] as f32);
+    let mut axes = [None; 3];
+    // Forty scene pixels along the axis, projected: its screen direction and size there.
+    for (i, axis) in GIZMO_AXES.iter().enumerate() {
+        let q = [position[0] + axis[0] * 40.0, position[1] + axis[1] * 40.0, position[2] + axis[2] * 40.0];
+        let Some(p) = view.project(q) else { continue };
+        let d = vec2(p[0] as f32 - c[0] as f32, p[1] as f32 - c[1] as f32);
+        let len = d.length();
+        if len > 0.5 {
+            axes[i] = Some((d / len, f64::from(len) / 40.0));
+        }
+    }
+    Some(Gizmo { uid, position, rotation: arr3(o.get("rotation")), scale: arr3(o.get("scale")), centre, axes, view: *view, origin })
+}
+
+/// A rotation ring of `g` around `axis`, as a screen polyline sized at about 70 image pixels.
+fn ring_points(g: &Gizmo, axis: usize) -> Vec<egui::Pos2> {
+    let ppu = g.axes.iter().flatten().map(|(_, s)| *s).fold(0.0f64, f64::max).max(1e-6);
+    let r = 70.0 / ppu;
+    let (e1, e2) = match axis {
+        0 => ([0.0, 1.0, 0.0], [0.0, 0.0, 1.0]),
+        1 => ([1.0, 0.0, 0.0], [0.0, 0.0, 1.0]),
+        _ => ([1.0, 0.0, 0.0], [0.0, 1.0, 0.0]),
+    };
+    let mut pts = Vec::with_capacity(65);
+    for i in 0..=64 {
+        let a = std::f64::consts::TAU * f64::from(i) / 64.0;
+        let (sa, ca) = a.sin_cos();
+        let p = [g.position[0] + r * (ca * e1[0] + sa * e2[0]), g.position[1] + r * (ca * e1[1] + sa * e2[1]), g.position[2] + r * (ca * e1[2] + sa * e2[2])];
+        let Some(s) = g.view.project(p) else { return Vec::new() };
+        pts.push(g.origin + vec2(s[0] as f32, s[1] as f32));
+    }
+    pts
+}
+
+/// One frame of a gizmo drag: move, turn or scale the dragged object along its axis. The drag is
+/// merged into one undo step (`studio-gizmo-<uid>`), so a whole drag undoes at once.
+fn gizmo_transform(
+    app: &mut EffectcraftApp,
+    ctx: &egui::Context,
+    st: &StudioState,
+    g: &Gizmo,
+    drag: GizmoDrag,
+    delta: egui::Vec2,
+    pointer: Option<egui::Pos2>,
+) {
+    if drag.uid != g.uid {
+        return;
+    }
+    let merge = format!("studio-gizmo-{}", g.uid);
+    match drag.mode {
+        // Rotate: the pointer's angle around the object turns it around the ring's axis.
+        1 => {
+            let Some(p) = pointer else { return };
+            let a = f64::from(p.y - g.centre.y).atan2(f64::from(p.x - g.centre.x));
+            let mut d = a - drag.angle;
+            while d > std::f64::consts::PI {
+                d -= std::f64::consts::TAU;
+            }
+            while d < -std::f64::consts::PI {
+                d += std::f64::consts::TAU;
+            }
+            ctx.data_mut(|c| c.insert_temp(gizmo_drag_id(), GizmoDrag { angle: a, ..drag }));
+            if d.abs() < 1e-7 {
+                return;
+            }
+            // Scene Y and image Y both point down, so the same turn on screen is positive about X
+            // and Z and negative about Y.
+            let mut r = g.rotation;
+            r[drag.axis] += d.to_degrees() * if drag.axis == 1 { -1.0 } else { 1.0 };
+            run(app, ctx, "studio.setObject", json!({"layer": st.layer, "effect": st.effect, "object": g.uid, "rotation": r, "merge": merge}));
+        }
+        // Scale: drag out along the axis to grow, in along it to shrink.
+        2 => {
+            let Some((dir, _)) = g.axes[drag.axis] else { return };
+            let f = (1.0 + f64::from(delta.x * dir.x + delta.y * dir.y) / 80.0).clamp(0.05, 20.0);
+            let mut s = g.scale;
+            s[drag.axis] = (s[drag.axis] * f).clamp(-100_000.0, 100_000.0);
+            run(app, ctx, "studio.setObject", json!({"layer": st.layer, "effect": st.effect, "object": g.uid, "scale": s, "merge": merge}));
+        }
+        // Move: the pointer's travel along the axis, in scene pixels.
+        _ => {
+            let Some((dir, ppu)) = g.axes[drag.axis] else { return };
+            let along = f64::from(delta.x * dir.x + delta.y * dir.y) / ppu.max(1e-9);
+            if !along.is_finite() || along == 0.0 {
+                return;
+            }
+            let mut p = g.position;
+            p[drag.axis] += along;
+            run(app, ctx, "studio.setObject", json!({"layer": st.layer, "effect": st.effect, "object": g.uid, "position": p, "merge": merge}));
+        }
     }
 }
 

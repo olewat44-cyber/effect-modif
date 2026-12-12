@@ -269,20 +269,23 @@ pub fn render(scene: &Scene, camera: &Camera, screen: &Screen, w: u32, h: u32, o
         }
     }
     let raster_us = perf::ms(t0) - setup_us;
-    // Resolve the samples and encode.
+    // Resolve the samples and encode. An uncovered pixel needs no conversion at all: it is the
+    // background (encoded once, outside the loop) or transparent. Every other pixel used to pay
+    // three `powf` calls for it, on a frame that is mostly empty.
     let bg = opts.background.map(|c| [math::srgb_to_linear(c[0]), math::srgb_to_linear(c[1]), math::srgb_to_linear(c[2])]);
+    let bg_px = bg.map(|b| [math::linear_to_srgb(b[0]) as f32, math::linear_to_srgb(b[1]) as f32, math::linear_to_srgb(b[2]) as f32, 1.0]);
+    let empty = bg_px.unwrap_or([0.0; 4]);
     let inv = 1.0 / samples as f32;
     let mut out = vec![[0.0f32; 4]; pixels];
     for (i, c) in buf.color[..pixels].iter().enumerate() {
         let n = buf.cover[i];
-        let a = (n * inv).clamp(0.0, 1.0);
-        let mut lin = [0.0f64; 3];
-        if n > 0.0 {
-            let k = 1.0 / n;
-            for ch in 0..3 {
-                lin[ch] = f64::from(c[ch] * k);
-            }
+        if n <= 0.0 {
+            out[i] = empty;
+            continue;
         }
+        let a = (n * inv).clamp(0.0, 1.0);
+        let k = 1.0 / n;
+        let mut lin = [f64::from(c[0] * k), f64::from(c[1] * k), f64::from(c[2] * k)];
         if let Some(b) = bg {
             for (ch, v) in lin.iter_mut().enumerate() {
                 *v = *v * f64::from(a) + b[ch] * f64::from(1.0 - a);
