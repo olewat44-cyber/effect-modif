@@ -223,7 +223,7 @@ fn preview(
     // Upload into the texture the panel already holds: `load_texture` would create a new GPU
     // texture (and free the old one) every time the camera or the scene changes.
     let tex = match ctx.data(|d| d.get_temp::<CachedPreview>(preview_id())) {
-        Some(c) => {
+        Some(mut c) => {
             c.tex.set(img, TextureOptions::LINEAR);
             c.tex
         }

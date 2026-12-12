@@ -171,7 +171,24 @@ composition camera. No other EffectCraft system was touched.
 | `crates/effects/src/studio/raster.rs` | `Prepared` material, faster `shade`, branch-free ortho path, `1/area`, per-sample reciprocal, stack clipping, scratch buffers, timings |
 | `crates/effects/src/studio/perf.rs` | new: `Stats`, `store`, `last`, `ms` |
 | `crates/effects/src/studio.rs` | `pub mod perf` |
-| `crates/ui-egui/src/panels/studio.rs` | `scene_info` (one evaluation per frame), texture `set()` reuse, timing readout, create feedback |
+| `crates/ui-egui/src/panels/studio.rs` | `scene_info` (one evaluation per frame), texture `set()` reuse (with `mut` binding for `E0596`), timing readout, create feedback |
+
+## 7a. Compile fix (cloud build round 1)
+
+**Error:** `E0596: cannot borrow c.tex as mutable, as c is not declared as mutable` at
+`crates/ui-egui/src/panels/studio.rs:226-227`.
+
+**Cause:** the texture-reuse branch of `preview()` bound the cached value as
+`Some(c) => { c.tex.set(img, TextureOptions::LINEAR); c.tex }`. `TextureHandle::set` needs a mutable
+borrow of the handle, so the binding must be mutable. The other branch (`None =>
+ctx.load_texture(...)`) does not borrow a cached value and needs no change.
+
+**Fix (minimal):** `Some(c)` → `Some(mut c)`. The texture caching itself is unchanged: the same
+`TextureHandle` is still updated in place and reused, and no clone, allocation or `unsafe` was
+added.
+
+**Verified:** `rustfmt --edition 2024` on the file, exit 0 (it parses). Not verified: the build — no
+local `cargo` run is allowed; the next cloud build confirms it.
 
 ## 8. Tests performed
 
