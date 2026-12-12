@@ -75,14 +75,26 @@ pub fn quality_of(params: &Params) -> (u32, u32) {
 /// The camera the composition camera gives the effect, or the default comp view when the host
 /// knows none (a comp without a camera layer still has a view; the host reports it).
 pub fn comp_camera(ctx: &EffectCtx, layer_size: [f64; 2]) -> raster::Camera {
-    match ctx.env.host.and_then(|h| h.comp_scene()).and_then(|s| s.camera) {
-        Some(m) => raster::Camera::from_comp(&m),
-        None => {
-            let [lw, lh] = layer_size;
-            let d = lw.max(lh).max(1.0) * 2.0;
-            raster::Camera::perspective([lw * 0.5, lh * 0.5, -d], [lw * 0.5, lh * 0.5, 0.0], 50.0, lw, lh)
+    let [lw, lh] = layer_size;
+    let lw = lw.max(1.0);
+    let lh = lh.max(1.0);
+    // The host hands the comp camera over already rebased into this layer's effect space (see
+    // `FxHost::comp_scene`). Reject the degenerate cases the engine's preview rejects too: a
+    // non-finite matrix, an orthographic camera (its W row is constant, so it carries no depth
+    // for the rasteriser) or a camera that does not look at the layer plane. Fall back to the
+    // default perspective view instead of drawing nothing.
+    if let Some(m) = ctx.env.host.and_then(|h| h.comp_scene()).and_then(|s| s.camera) {
+        if m.iter().flatten().all(|v| v.is_finite()) && !(m[2][0].abs() < 1e-12 && m[2][1].abs() < 1e-12 && m[2][2].abs() < 1e-12) {
+            let camera = raster::Camera::from_comp(&m);
+            let centre = [lw * 0.5, lh * 0.5, 0.0];
+            let w = camera.m[2][0] * centre[0] + camera.m[2][1] * centre[1] + camera.m[2][2] * centre[2] + camera.m[2][3];
+            if w > 1e-3 {
+                return camera;
+            }
         }
     }
+    let d = lw.max(lh).max(1.0) * 2.0;
+    raster::Camera::perspective([lw * 0.5, lh * 0.5, -d], [lw * 0.5, lh * 0.5, 0.0], 50.0, lw, lh)
 }
 
 /// The editor's navigation camera: an orbit around `target` (`yaw`/`pitch` in degrees,

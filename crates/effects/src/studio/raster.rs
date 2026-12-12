@@ -545,9 +545,22 @@ fn raster(
             nrm[i][k] = vs[i].n[k] * inv_w[i];
         }
     }
-    let area = (sx[1] - sx[0]) * (sy[2] - sy[0]) - (sx[2] - sx[0]) * (sy[1] - sy[0]);
+    let mut area = (sx[1] - sx[0]) * (sy[2] - sy[0]) - (sx[2] - sx[0]) * (sy[1] - sy[0]);
     if !area.is_finite() || area.abs() < 1e-12 {
         return;
+    }
+    // A triangle can arrive with either winding (the primitive meshes are single-sided but the
+    // rasteriser is shared with the double-sided Plane, and perspective can flip small or side-on
+    // triangles). A negative screen-space area inverts the barycentric signs, which makes the
+    // inside-test reject real interior pixels and draw garbage instead. Flip vertices 1 and 2 so
+    // the area is positive and the barycentric math stays correct.
+    if area < 0.0 {
+        sx.swap(1, 2);
+        sy.swap(1, 2);
+        inv_w.swap(1, 2);
+        pos.swap(1, 2);
+        nrm.swap(1, 2);
+        area = -area;
     }
     let inv_area = 1.0 / area;
     let min_x = sx.iter().copied().fold(f64::INFINITY, f64::min).floor();

@@ -194,6 +194,11 @@ fn preview(
     app.session.revision.hash(&mut hs);
     st.layer.hash(&mut hs);
     st.effect.hash(&mut hs);
+    // Comp time: an animated composition camera must invalidate the cached preview even when the
+    // project revision is unchanged.
+    if let Some(cid) = app.session.active_comp_id() {
+        app.session.time_of(cid).0.hash(&mut hs);
+    }
     st.comp_camera.hash(&mut hs);
     st.ortho.hash(&mut hs);
     st.yaw.to_bits().hash(&mut hs);
