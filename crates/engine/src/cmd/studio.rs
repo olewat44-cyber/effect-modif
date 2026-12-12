@@ -28,8 +28,41 @@ fn target(s: &Session, cid: ItemId, lid: LayerId, p: &Value, cmd: &str) -> Resul
     let l = s.project.comp(cid).and_then(|c| c.layer(lid)).ok_or(EngineError::NoComp)?;
     match p.get("effect").and_then(Value::as_u64) {
         Some(u) => effects_of(l).find(|g| g.uid == u).map(|g| g.uid).ok_or_else(|| bad(cmd, format!("no 3D Studio effect {u} on this layer"))),
-        None => effects_of(l).next().map(|g| g.uid).ok_or_else(|| bad(cmd, "the layer has no 3D Studio effect (run studio.add)")),
+        None => effects_of(l)
+            .next()
+            .map(|g| g.uid)
+            .ok_or_else(|| bad(cmd, "the layer has no 3D Studio effect (apply it from the Effects panel, or run studio.add)")),
     }
+}
+
+/// The effect's scene group, made when the effect has none.
+///
+/// A 3D Studio effect applied from the Effects panel has no scene children yet (`studio.add`
+/// builds a starting scene, `effect.apply` does not). Every scene edit goes through here, so the
+/// first object, material or setting creates the scene instead of failing with "the scene is
+/// gone" and leaving the click with no effect.
+fn ensure_scene<'a>(ids: &mut Ids, fx: &'a mut PropGroup) -> &'a mut PropGroup {
+    if !fx.children.iter().any(|c| matches!(c, Node::Group(g) if g.match_id == scene::SCENE)) {
+        let g = scene::scene_group(ids);
+        fx.children.push(g.into());
+    }
+    fx.sub_mut(scene::SCENE).expect("the scene group exists")
+}
+
+/// The first material of the scene, made when there is none (a new object needs one).
+fn ensure_material(ids: &mut Ids, sc: &mut PropGroup) -> u64 {
+    if let Some(g) = sc.groups().find(|g| g.match_id == scene::MATERIAL) {
+        return g.uid;
+    }
+    let mat = scene::material_group(ids, "Material 1", [0.8, 0.8, 0.8]);
+    let uid = mat.uid;
+    sc.children.push(mat.into());
+    uid
+}
+
+/// The error for a scene edit on an effect that has no scene: the first Add Object creates one.
+fn no_scene(cmd: &str) -> EngineError {
+    bad(cmd, "the 3D Studio effect has no scene yet (Add Object creates one)")
 }
 
 fn pt3(v: Option<&Value>) -> Option<[f64; 3]> {
@@ -103,26 +136,33 @@ fn add_object(s: &mut Session, p: &Value) -> Result<Value> {
         None => mesh::Kind::Cube,
     };
     let size = effect_bounds(s, cid, lid)?;
-    let position = pt3(p.get("position")).unwrap_or([size[0] * 0.5, size[1] * 0.5, 0.0]);
+    let position = pt3(p.get("position"));
     let name = str_p(p, "name").map(str::to_string);
     let material = p.get("material").and_then(Value::as_u64).unwrap_or(0);
     let out = s.edit("Add 3D Object", merge_p(p), |proj, st| {
         let mut next = proj.next_id;
         let l = layer_mut(proj, cid, lid)?;
-        let fx = l.props.find_group_mut(fx_uid).ok_or_else(|| bad(CMD, "the 3D Studio effect is gone"))?;
-        let sc = fx.sub_mut(scene::SCENE).ok_or_else(|| bad(CMD, "the scene is gone"))?;
         let mut ids = Ids(&mut next);
+        let fx = l.props.find_group_mut(fx_uid).ok_or_else(|| bad(CMD, "the 3D Studio effect is gone"))?;
+        let sc = ensure_scene(&mut ids, fx);
         let n = sc.groups().filter(|g| g.match_id == scene::OBJECT).count();
         let name = name.unwrap_or_else(|| format!("{} {}", kind.label(), n + 1));
-        let material = if material == 0 { sc.groups().find(|g| g.match_id == scene::MATERIAL).map(|g| g.uid).unwrap_or(0) } else { material };
+        let material = if material == 0 { ensure_material(&mut ids, sc) } else { material };
+        // Without a position the object lands at the layer's centre, stepped down and right for
+        // each object already there, so a new object is never hidden inside an older one.
+        let position = position.unwrap_or_else(|| {
+            let k = n as f64;
+            [size[0] * 0.5 + k * 24.0, size[1] * 0.5 + k * 24.0, 0.0]
+        });
         let obj = scene::object_group(&mut ids, &name, kind, position, material);
         let uid = obj.uid;
         sc.children.push(obj.into());
         proj.next_id = next;
+        st.selected_layers = vec![lid];
         st.selected_props = vec![(lid, uid)];
-        Ok(uid)
+        Ok((uid, name))
     })?;
-    Ok(json!({"layer": lid.0, "effect": fx_uid, "object": out}))
+    Ok(json!({"layer": lid.0, "effect": fx_uid, "object": out.0, "name": out.1}))
 }
 
 /// The uids a command names in `objects` (or its single `object`).
@@ -154,7 +194,7 @@ fn remove_objects(s: &mut Session, p: &Value) -> Result<Value> {
     let n = s.edit("Delete 3D Objects", merge_p(p), |proj, st| {
         let l = layer_mut(proj, cid, lid)?;
         let fx = l.props.find_group_mut(fx_uid).ok_or_else(|| bad(CMD, "the 3D Studio effect is gone"))?;
-        let sc = fx.sub_mut(scene::SCENE).ok_or_else(|| bad(CMD, "the scene is gone"))?;
+        let sc = fx.sub_mut(scene::SCENE).ok_or_else(|| no_scene(CMD))?;
         let before = sc.children.len();
         sc.children.retain(|c| !(c.match_id() == scene::OBJECT && keys.contains(&c.uid())));
         // Children of a deleted object lose their parent rather than pointing at nothing.
@@ -184,7 +224,7 @@ fn duplicate_objects(s: &mut Session, p: &Value) -> Result<Value> {
         let mut next = proj.next_id;
         let l = layer_mut(proj, cid, lid)?;
         let fx = l.props.find_group_mut(fx_uid).ok_or_else(|| bad(CMD, "the 3D Studio effect is gone"))?;
-        let sc = fx.sub_mut(scene::SCENE).ok_or_else(|| bad(CMD, "the scene is gone"))?;
+        let sc = fx.sub_mut(scene::SCENE).ok_or_else(|| no_scene(CMD))?;
         let mut made = vec![];
         for key in &keys {
             let Some(i) = sc.children.iter().position(|c| c.uid() == *key && c.match_id() == scene::OBJECT) else { continue };
@@ -243,7 +283,7 @@ fn set_object(s: &mut Session, p: &Value) -> Result<Value> {
     s.edit("Edit 3D Object", merge_p(p), |proj, st| {
         let l = layer_mut(proj, cid, lid)?;
         let fx = l.props.find_group_mut(fx_uid).ok_or_else(|| bad(CMD, "the 3D Studio effect is gone"))?;
-        let sc = fx.sub_mut(scene::SCENE).ok_or_else(|| bad(CMD, "the scene is gone"))?;
+        let sc = fx.sub_mut(scene::SCENE).ok_or_else(|| no_scene(CMD))?;
         let g = sc
             .children
             .iter_mut()
@@ -282,8 +322,8 @@ fn add_material(s: &mut Session, p: &Value) -> Result<Value> {
         let mut next = proj.next_id;
         let l = layer_mut(proj, cid, lid)?;
         let fx = l.props.find_group_mut(fx_uid).ok_or_else(|| bad(CMD, "the 3D Studio effect is gone"))?;
-        let sc = fx.sub_mut(scene::SCENE).ok_or_else(|| bad(CMD, "the scene is gone"))?;
         let mut ids = Ids(&mut next);
+        let sc = ensure_scene(&mut ids, fx);
         let n = sc.groups().filter(|g| g.match_id == scene::MATERIAL).count();
         let name = name.unwrap_or_else(|| format!("Material {}", n + 1));
         let mat = scene::material_group(&mut ids, &name, base);
@@ -330,7 +370,7 @@ fn set_material(s: &mut Session, p: &Value) -> Result<Value> {
     s.edit("Edit 3D Material", merge_p(p), |proj, st| {
         let l = layer_mut(proj, cid, lid)?;
         let fx = l.props.find_group_mut(fx_uid).ok_or_else(|| bad(CMD, "the 3D Studio effect is gone"))?;
-        let sc = fx.sub_mut(scene::SCENE).ok_or_else(|| bad(CMD, "the scene is gone"))?;
+        let sc = fx.sub_mut(scene::SCENE).ok_or_else(|| no_scene(CMD))?;
         let g = sc
             .children
             .iter_mut()
@@ -360,7 +400,7 @@ fn remove_material(s: &mut Session, p: &Value) -> Result<Value> {
     s.edit("Delete 3D Material", merge_p(p), |proj, st| {
         let l = layer_mut(proj, cid, lid)?;
         let fx = l.props.find_group_mut(fx_uid).ok_or_else(|| bad(CMD, "the 3D Studio effect is gone"))?;
-        let sc = fx.sub_mut(scene::SCENE).ok_or_else(|| bad(CMD, "the scene is gone"))?;
+        let sc = fx.sub_mut(scene::SCENE).ok_or_else(|| no_scene(CMD))?;
         let before = sc.children.len();
         sc.children.retain(|c| !(c.match_id() == scene::MATERIAL && c.uid() == key));
         for c in sc.children.iter_mut() {
@@ -559,6 +599,7 @@ fn comp_camera(ctx: &effectcraft_render::EvalCtx, layer: &effectcraft_project::L
 /// `None` when the layer or effect is gone. Everything is computed on the calling thread; the
 /// editor caches the result until the project or the camera changes.
 pub fn preview(s: &Session, r: &PreviewRequest) -> Option<(Vec<u8>, Vec<u32>)> {
+    let started = std::time::Instant::now();
     let cid = s.active_comp_id()?;
     let comp = s.project.comp(cid)?.clone();
     let layer = comp.layer(LayerId(r.layer))?.clone();
@@ -569,6 +610,8 @@ pub fn preview(s: &Session, r: &PreviewRequest) -> Option<(Vec<u8>, Vec<u32>)> {
         effectcraft_effects::flatten_params(g, &mut |pr| ctx.value(&layer, pr))
     };
     let scene = scene::parse(&params);
+    let eval_us = studio::perf::ms(started);
+    let cam_started = std::time::Instant::now();
     let [lw, lh] = effectcraft_render::effect_bounds(&s.project, &comp, &layer).0;
     let (lw, lh) = (lw.max(1.0), lh.max(1.0));
     let camera = if r.comp_camera {
@@ -584,7 +627,10 @@ pub fn preview(s: &Session, r: &PreviewRequest) -> Option<(Vec<u8>, Vec<u32>)> {
     let (w, h) = (r.width.clamp(16, 4096), r.height.clamp(16, 4096));
     let scale = (f64::from(w) / lw).min(f64::from(h) / lh);
     let screen = studio::raster::Screen { scale, offset: [(f64::from(w) - lw * scale) * 0.5, (f64::from(h) - lh * scale) * 0.5] };
+    let camera_us = studio::perf::ms(cam_started);
     let p = studio::preview(&scene, &camera, &screen, w, h, r.aa, r.grid, r.fast_shading);
+    // The rasteriser published its own phases; add the two the engine owns.
+    studio::perf::store(studio::perf::Stats { eval_us, camera_us, ..studio::perf::last() });
     Some((studio::preview_rgba(&p), p.ids))
 }
 

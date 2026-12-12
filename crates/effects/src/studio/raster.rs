@@ -8,10 +8,13 @@
 //! camera reaches an effect in (`EffectHost::comp_scene`). A preview camera of the editor is
 //! built in the same form, so the final render and the editor preview share one rasteriser.
 
+use std::cell::RefCell;
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use super::math::{self, V3};
 use super::mesh;
+use super::perf;
 use super::scene::{Material, Scene};
 
 /// A projection from scene space to effect-space pixels.
@@ -150,20 +153,80 @@ struct Vertex {
     id: u32,
 }
 
+/// A material's colours in linear light, and its constants, worked out once per object instead
+/// of once per sample: `shade` used to convert three colour channels with `powf` per pixel.
+#[derive(Clone, Copy, Debug)]
+struct Prepared {
+    base: [f64; 3],
+    /// Linear emission already multiplied by its strength.
+    emission: [f64; 3],
+    metallic: f64,
+    roughness: f64,
+    opacity: f64,
+}
+
+impl Prepared {
+    fn new(m: &Material) -> Prepared {
+        let lin = |c: [f64; 3]| [math::srgb_to_linear(c[0]), math::srgb_to_linear(c[1]), math::srgb_to_linear(c[2])];
+        let e = lin(m.emission);
+        let s = m.emission_strength;
+        Prepared {
+            base: lin(m.base),
+            emission: [e[0] * s, e[1] * s, e[2] * s],
+            metallic: m.metallic,
+            roughness: m.roughness.clamp(0.02, 1.0),
+            opacity: m.opacity.clamp(0.0, 1.0),
+        }
+    }
+}
+
+/// One object ready to draw: its mesh, its prepared material and where its vertices start.
+struct Draw {
+    mesh: Arc<mesh::Mesh>,
+    mat: Prepared,
+    at: usize,
+}
+
+/// Scratch buffers of this thread, reused between previews so a frame at the same size does not
+/// allocate (and zero) several megabytes again.
+#[derive(Default)]
+struct Buffers {
+    color: Vec<[f32; 4]>,
+    cover: Vec<f32>,
+    ids: Vec<u32>,
+    depth: Vec<f32>,
+}
+
+thread_local! {
+    static SCRATCH: RefCell<Buffers> = RefCell::new(Buffers::default());
+}
+
 /// Render `scene` through `camera` into a `w` × `h` image. Returns premultiplied sRGB pixels
 /// (row-major) and, per pixel, the 1-based index of the object drawn there (0 = background).
 pub fn render(scene: &Scene, camera: &Camera, screen: &Screen, w: u32, h: u32, opts: &Options) -> (Vec<[f32; 4]>, Vec<u32>) {
     let (w, h) = (w.max(1) as usize, h.max(1) as usize);
     let aa = opts.aa.clamp(1, 2) as usize;
     let samples = aa * aa;
-    let mut color = vec![[0.0f32; 4]; w * h];
+    let pixels = w * h;
+    let t0 = Instant::now();
+    let mut buf = SCRATCH.with(|s| std::mem::take(&mut *s.borrow_mut()));
+    if buf.color.len() < pixels {
+        buf.color.resize(pixels, [0.0; 4]);
+        buf.cover.resize(pixels, 0.0);
+        buf.ids.resize(pixels, 0);
+    }
+    buf.color[..pixels].fill([0.0; 4]);
     // Weighted alpha of the samples that reached each pixel (material opacity, not just coverage).
-    let mut cover = vec![0.0f32; w * h];
-    let mut ids = vec![0u32; w * h];
-    let mut depth = vec![f32::INFINITY; w * h * samples];
+    buf.cover[..pixels].fill(0.0);
+    buf.ids[..pixels].fill(0);
+    let sample_count = pixels * samples;
+    if buf.depth.len() < sample_count {
+        buf.depth.resize(sample_count, f32::INFINITY);
+    }
+    buf.depth[..sample_count].fill(f32::INFINITY);
     // Every object's vertices in scene space, in draw order.
     let mut verts: Vec<Vertex> = vec![];
-    let mut draw: Vec<(std::sync::Arc<mesh::Mesh>, Material, usize)> = vec![];
+    let mut draw: Vec<Draw> = vec![];
     for (oi, object) in scene.objects.iter().enumerate() {
         if !object.visible {
             continue;
@@ -176,25 +239,42 @@ pub fn render(scene: &Scene, camera: &Camera, screen: &Screen, w: u32, h: u32, o
         if culled(camera, &world, mesh.min, mesh.max, screen, (w, h)) {
             continue;
         }
-        let mat = scene.material_for(object);
         let at = verts.len();
         for (p, n) in mesh.pos.iter().zip(mesh.nrm.iter()) {
             verts.push(Vertex { p: math::apply(&world, *p), n: math::norm(math::apply_dir(&world, *n)), id: oi as u32 + 1 });
         }
-        draw.push((mesh, mat, at));
+        draw.push(Draw { mesh, mat: Prepared::new(&scene.material_for(object)), at });
     }
-    for (mesh, mat, at) in &draw {
-        for t in mesh.idx.as_chunks::<3>().0 {
-            let (a, b, c) = (verts[at + t[0] as usize], verts[at + t[1] as usize], verts[at + t[2] as usize]);
-            draw_triangle(&[a, b, c], mat, camera, screen, &mut color, &mut depth, &mut cover, &mut ids, (w, h), aa, opts);
+    let setup_us = perf::ms(t0);
+    let mut triangles = 0u32;
+    let mut lit = 0u32;
+    for d in &draw {
+        for t in d.mesh.idx.as_chunks::<3>().0 {
+            let (a, b, c) = (verts[d.at + t[0] as usize], verts[d.at + t[1] as usize], verts[d.at + t[2] as usize]);
+            triangles += 1;
+            draw_triangle(
+                &[a, b, c],
+                &d.mat,
+                camera,
+                screen,
+                &mut buf.color[..pixels],
+                &mut buf.depth[..sample_count],
+                &mut buf.cover[..pixels],
+                &mut buf.ids[..pixels],
+                (w, h),
+                aa,
+                opts,
+                &mut lit,
+            );
         }
     }
+    let raster_us = perf::ms(t0) - setup_us;
     // Resolve the samples and encode.
     let bg = opts.background.map(|c| [math::srgb_to_linear(c[0]), math::srgb_to_linear(c[1]), math::srgb_to_linear(c[2])]);
     let inv = 1.0 / samples as f32;
-    let mut out = vec![[0.0f32; 4]; w * h];
-    for (i, c) in color.iter().enumerate() {
-        let n = cover[i];
+    let mut out = vec![[0.0f32; 4]; pixels];
+    for (i, c) in buf.color[..pixels].iter().enumerate() {
+        let n = buf.cover[i];
         let a = (n * inv).clamp(0.0, 1.0);
         let mut lin = [0.0f64; 3];
         if n > 0.0 {
@@ -220,9 +300,26 @@ pub fn render(scene: &Scene, camera: &Camera, screen: &Screen, w: u32, h: u32, o
         px[2] *= alpha;
         out[i] = px;
     }
+    let resolve_us = perf::ms(t0) - setup_us - raster_us;
+    let mut grid_us = 0.0;
     if opts.grid {
+        let g = Instant::now();
         draw_grid(&mut out, camera, screen, (w, h));
+        grid_us = perf::ms(g);
     }
+    perf::store(perf::Stats {
+        eval_us: 0.0,
+        camera_us: 0.0,
+        setup_us,
+        raster_us,
+        grid_us,
+        resolve_us: (resolve_us - grid_us).max(0.0),
+        triangles,
+        samples: lit,
+        objects: draw.len() as u32,
+    });
+    let ids = buf.ids[..pixels].to_vec();
+    SCRATCH.with(|s| *s.borrow_mut() = buf);
     (out, ids)
 }
 
@@ -351,10 +448,14 @@ fn clip_line(camera: &Camera, a: V3, b: V3) -> Option<(V3, V3)> {
 }
 
 /// Clip a triangle against the camera's near plane (`W > 0`), then rasterise it sample by sample.
+///
+/// Clipping by one plane turns a triangle into at most four vertices, so the polygon and the
+/// per-vertex depths stay on the stack: the old version allocated two `Vec`s per triangle, which
+/// on a 20-object scene meant thousands of allocations per frame.
 #[allow(clippy::too_many_arguments)]
 fn draw_triangle(
     tri: &[Vertex; 3],
-    mat: &Material,
+    mat: &Prepared,
     camera: &Camera,
     screen: &Screen,
     color: &mut [[f32; 4]],
@@ -364,41 +465,50 @@ fn draw_triangle(
     size: (usize, usize),
     aa: usize,
     opts: &Options,
+    lit: &mut u32,
 ) {
     // Clip in scene space against W = 0 (the camera plane); perspective only.
-    let mut poly: Vec<Vertex> = Vec::with_capacity(4);
+    let mut poly = [tri[0]; 4];
+    let mut n = 0usize;
     if camera.ortho {
-        poly.extend_from_slice(tri);
+        poly[..3].copy_from_slice(tri);
+        n = 3;
     } else {
         let w_of = |v: &Vertex| camera.m[2][0] * v.p[0] + camera.m[2][1] * v.p[1] + camera.m[2][2] * v.p[2] + camera.m[2][3];
-        let w: Vec<f64> = tri.iter().map(w_of).collect();
+        let w = [w_of(&tri[0]), w_of(&tri[1]), w_of(&tri[2])];
         let near = 1e-6;
         for i in 0..3 {
             let j = (i + 1) % 3;
             let (wi, wj) = (w[i], w[j]);
-            if wi > near {
-                poly.push(tri[i]);
+            if wi > near && n < poly.len() {
+                poly[n] = tri[i];
+                n += 1;
             }
-            if (wi > near) != (wj > near) {
+            if (wi > near) != (wj > near) && n < poly.len() {
                 let t = (near - wi) / (wj - wi);
-                poly.push(Vertex { p: math::lerp(tri[i].p, tri[j].p, t), n: math::lerp(tri[i].n, tri[j].n, t), id: tri[i].id });
+                poly[n] = Vertex { p: math::lerp(tri[i].p, tri[j].p, t), n: math::lerp(tri[i].n, tri[j].n, t), id: tri[i].id };
+                n += 1;
             }
         }
     }
-    if poly.len() < 3 {
+    if n < 3 {
         return;
     }
-    for k in 1..poly.len() - 1 {
-        let fan = [poly[0], poly[k], poly[k + 1]];
-        raster(&fan, mat, camera, screen, color, depth, cover, ids, size, aa, opts);
+    for k in 1..n - 1 {
+        raster(&[poly[0], poly[k], poly[k + 1]], mat, camera, screen, color, depth, cover, ids, size, aa, opts, lit);
     }
 }
 
 /// One clipped triangle (scene-space vertices) into the buffers.
+///
+/// Everything that does not change inside the triangle is worked out once: the reciprocal of the
+/// area, and every vertex attribute already multiplied by 1/W. A sample then needs one reciprocal
+/// for the position and the normal together, where it used to do two divisions per attribute and
+/// two divisions per barycentric weight.
 #[allow(clippy::too_many_arguments)]
 fn raster(
     vs: &[Vertex; 3],
-    mat: &Material,
+    mat: &Prepared,
     camera: &Camera,
     screen: &Screen,
     color: &mut [[f32; 4]],
@@ -408,11 +518,14 @@ fn raster(
     (w, h): (usize, usize),
     aa: usize,
     opts: &Options,
+    lit: &mut u32,
 ) {
-    // Screen positions and 1/W per vertex.
+    // Screen positions, 1/W, and the attributes scaled by 1/W.
     let mut sx = [0.0f64; 3];
     let mut sy = [0.0f64; 3];
     let mut inv_w = [0.0f64; 3];
+    let mut pos = [[0.0f64; 3]; 3];
+    let mut nrm = [[0.0f64; 3]; 3];
     for i in 0..3 {
         let wv = camera.depth(vs[i].p);
         if !camera.ortho && (wv <= 1e-6 || wv.is_nan()) {
@@ -424,11 +537,16 @@ fn raster(
         sx[i] = ex * screen.scale + screen.offset[0];
         sy[i] = ey * screen.scale + screen.offset[1];
         inv_w[i] = if camera.ortho { 1.0 } else { 1.0 / wv };
+        for k in 0..3 {
+            pos[i][k] = vs[i].p[k] * inv_w[i];
+            nrm[i][k] = vs[i].n[k] * inv_w[i];
+        }
     }
     let area = (sx[1] - sx[0]) * (sy[2] - sy[0]) - (sx[2] - sx[0]) * (sy[1] - sy[0]);
     if !area.is_finite() || area.abs() < 1e-12 {
         return;
     }
+    let inv_area = 1.0 / area;
     let min_x = sx.iter().copied().fold(f64::INFINITY, f64::min).floor();
     let max_x = sx.iter().copied().fold(f64::NEG_INFINITY, f64::max).ceil();
     let min_y = sy.iter().copied().fold(f64::INFINITY, f64::min).floor();
@@ -443,7 +561,11 @@ fn raster(
     if x0 >= x1 || y0 >= y1 {
         return;
     }
+    let (ax, ay) = (sx[0], sy[0]);
+    let (bx, by) = (sx[1], sy[1]);
+    let (cx, cy) = (sx[2], sy[2]);
     let step = 1.0 / aa as f64;
+    let alpha = mat.opacity as f32;
     for py in y0..y1 {
         for px in x0..x1 {
             for si in 0..aa {
@@ -451,8 +573,16 @@ fn raster(
                     let fx = px as f64 + (si as f64 + 0.5) * step;
                     let fy = py as f64 + (sj as f64 + 0.5) * step;
                     // Barycentric coordinates in screen space.
-                    let (b0, b1, b2) = bary([sx[0], sy[0]], [sx[1], sy[1]], [sx[2], sy[2]], [fx, fy], area);
-                    if b0 < 0.0 || b1 < 0.0 || b2 < 0.0 {
+                    let b0 = ((bx - fx) * (cy - fy) - (cx - fx) * (by - fy)) * inv_area;
+                    if b0 < 0.0 {
+                        continue;
+                    }
+                    let b1 = ((cx - fx) * (ay - fy) - (ax - fx) * (cy - fy)) * inv_area;
+                    if b1 < 0.0 {
+                        continue;
+                    }
+                    let b2 = 1.0 - b0 - b1;
+                    if b2 < 0.0 {
                         continue;
                     }
                     let iw = b0 * inv_w[0] + b1 * inv_w[1] + b2 * inv_w[2];
@@ -464,31 +594,26 @@ fn raster(
                         continue;
                     }
                     depth[di] = iw as f32;
-                    let wp = |k: usize| {
-                        // Perspective-correct attributes (orthographic weights are already affine).
-                        if camera.ortho {
-                            b0 * vs[0].p[k] + b1 * vs[1].p[k] + b2 * vs[2].p[k]
-                        } else {
-                            (b0 * vs[0].p[k] * inv_w[0] + b1 * vs[1].p[k] * inv_w[1] + b2 * vs[2].p[k] * inv_w[2]) / iw
-                        }
-                    };
-                    let wn = |k: usize| {
-                        if camera.ortho {
-                            b0 * vs[0].n[k] + b1 * vs[1].n[k] + b2 * vs[2].n[k]
-                        } else {
-                            (b0 * vs[0].n[k] * inv_w[0] + b1 * vs[1].n[k] * inv_w[1] + b2 * vs[2].n[k] * inv_w[2]) / iw
-                        }
-                    };
-                    let p = [wp(0), wp(1), wp(2)];
-                    let n = math::norm([wn(0), wn(1), wn(2)]);
+                    // One reciprocal for the position and the normal together.
+                    let inv = 1.0 / iw;
+                    let p = [
+                        (b0 * pos[0][0] + b1 * pos[1][0] + b2 * pos[2][0]) * inv,
+                        (b0 * pos[0][1] + b1 * pos[1][1] + b2 * pos[2][1]) * inv,
+                        (b0 * pos[0][2] + b1 * pos[1][2] + b2 * pos[2][2]) * inv,
+                    ];
+                    let n = math::norm([
+                        (b0 * nrm[0][0] + b1 * nrm[1][0] + b2 * nrm[2][0]) * inv,
+                        (b0 * nrm[0][1] + b1 * nrm[1][1] + b2 * nrm[2][1]) * inv,
+                        (b0 * nrm[0][2] + b1 * nrm[1][2] + b2 * nrm[2][2]) * inv,
+                    ]);
                     let rgb = shade(mat, p, n, camera.eye, opts);
-                    let a = mat.opacity.clamp(0.0, 1.0);
+                    *lit += 1;
                     let idx = py * w + px;
-                    cover[idx] += a as f32;
+                    cover[idx] += alpha;
                     let c = &mut color[idx];
-                    c[0] += rgb[0] as f32 * a as f32;
-                    c[1] += rgb[1] as f32 * a as f32;
-                    c[2] += rgb[2] as f32 * a as f32;
+                    c[0] += rgb[0] as f32 * alpha;
+                    c[1] += rgb[1] as f32 * alpha;
+                    c[2] += rgb[2] as f32 * alpha;
                     ids[idx] = vs[0].id;
                 }
             }
@@ -496,63 +621,51 @@ fn raster(
     }
 }
 
-/// Barycentric coordinates of `p` in the triangle `a, b, c`, given its signed `area`.
-fn bary(a: [f64; 2], b: [f64; 2], c: [f64; 2], p: [f64; 2], area: f64) -> (f64, f64, f64) {
-    let l0 = ((b[0] - p[0]) * (c[1] - p[1]) - (c[0] - p[0]) * (b[1] - p[1])) / area;
-    let l1 = ((c[0] - p[0]) * (a[1] - p[1]) - (a[0] - p[0]) * (c[1] - p[1])) / area;
-    (l0, l1, 1.0 - l0 - l1)
-}
-
 /// Metallic-roughness shading of one sample, linear light 0..1.
-fn shade(mat: &Material, p: V3, n: V3, eye: V3, opts: &Options) -> [f64; 3] {
-    let base = [math::srgb_to_linear(mat.base[0]), math::srgb_to_linear(mat.base[1]), math::srgb_to_linear(mat.base[2])];
-    let mut nn = math::norm(n);
+///
+/// `n` is already a unit normal (the rasteriser normalises the interpolated one), and the
+/// material's colours arrive in linear light. The Fresnel power and the specular denominator are
+/// the same for the three channels, so they are worked out once per sample, not once per channel.
+fn shade(mat: &Prepared, p: V3, n: V3, eye: V3, opts: &Options) -> [f64; 3] {
+    let base = mat.base;
     let v = math::norm(math::sub(eye, p));
     // Two-sided: a face seen from behind is lit on that side.
-    if math::dot(nn, v) < 0.0 {
-        nn = math::mul(nn, -1.0);
-    }
-    let l = opts.light;
-    let ndl = math::dot(nn, l).max(0.0);
+    let nn = if math::dot(n, v) < 0.0 { math::mul(n, -1.0) } else { n };
+    let ndl = math::dot(nn, opts.light).max(0.0);
     let up = math::dot(nn, [0.0, -1.0, 0.0]).max(0.0);
+    // Hemisphere ambient: brighter above, dimmer below.
+    let hemi = opts.ambient * (0.55 + 0.45 * up);
     // Interaction preview: Lambert diffuse plus ambient and emission only. This skips the GGX /
     // Smith / Schlick specular, the most expensive part per sample, but keeps every object and
     // the grid visible. The full model returns after the drag ends.
     if opts.fast_shading {
         let mut out = [0.0f64; 3];
         for ch in 0..3 {
-            let diffuse = base[ch] / std::f64::consts::PI;
-            let key = diffuse * ndl * opts.light_intensity;
-            let ambient = opts.ambient * base[ch] * (0.55 + 0.45 * up);
-            let emission = if mat.emission_strength > 0.0 { math::srgb_to_linear(mat.emission[ch]) * mat.emission_strength } else { 0.0 };
-            out[ch] = (key + ambient + emission).clamp(0.0, 1.0);
+            let key = base[ch] / std::f64::consts::PI * ndl * opts.light_intensity;
+            out[ch] = (key + hemi * base[ch] + mat.emission[ch]).clamp(0.0, 1.0);
         }
         return out;
     }
     let ndv = math::dot(nn, v).max(1e-3);
-    let h = math::norm(math::add(l, v));
+    let h = math::norm(math::add(opts.light, v));
     let ndh = math::dot(nn, h).max(0.0);
-    let rough = mat.roughness.clamp(0.02, 1.0);
-    let alpha = rough * rough;
+    let alpha = mat.roughness * mat.roughness;
     let a2 = alpha * alpha;
     let den = ndh * ndh * (a2 - 1.0) + 1.0;
     let d = a2 / (std::f64::consts::PI * den * den);
     let k = alpha * 0.5;
     let gv = ndv / (ndv * (1.0 - k) + k);
     let gl = ndl / (ndl * (1.0 - k) + k);
+    let fresnel = (1.0 - ndv).powi(5);
+    let spec = d * gv * gl / (4.0 * ndv * ndl).max(1e-4);
+    let kd0 = 1.0 - mat.metallic;
     let mut out = [0.0f64; 3];
     for ch in 0..3 {
-        let f0 = 0.04 * (1.0 - mat.metallic) + base[ch] * mat.metallic;
-        let f = f0 + (1.0 - f0) * (1.0 - ndv).powi(5);
-        let spec = d * gv * gl * f / (4.0 * ndv * ndl).max(1e-4);
-        let kd = (1.0 - f) * (1.0 - mat.metallic);
-        let diffuse = kd * base[ch] / std::f64::consts::PI;
-        let key = (diffuse + spec) * ndl * opts.light_intensity;
-        // Hemisphere ambient: brighter above, dimmer below.
-        let up = math::dot(nn, [0.0, -1.0, 0.0]).max(0.0);
-        let ambient = opts.ambient * base[ch] * (0.55 + 0.45 * up);
-        let emission = if mat.emission_strength > 0.0 { math::srgb_to_linear(mat.emission[ch]) * mat.emission_strength } else { 0.0 };
-        out[ch] = (key + ambient + emission).clamp(0.0, 1.0);
+        let f0 = 0.04 * kd0 + base[ch] * mat.metallic;
+        let f = f0 + (1.0 - f0) * fresnel;
+        let diffuse = (1.0 - f) * kd0 * base[ch] / std::f64::consts::PI;
+        let key = (diffuse + spec * f) * ndl * opts.light_intensity;
+        out[ch] = (key + hemi * base[ch] + mat.emission[ch]).clamp(0.0, 1.0);
     }
     out
 }

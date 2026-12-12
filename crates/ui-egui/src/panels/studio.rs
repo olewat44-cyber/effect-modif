@@ -67,6 +67,29 @@ struct CachedPreview {
     key: u64,
     tex: egui::TextureHandle,
     ids: Vec<u32>,
+    /// How long the render and its upload took (milliseconds), shown under the viewport.
+    ms: f32,
+}
+
+fn scene_cache_id() -> egui::Id {
+    egui::Id::unique("studio-scene-info")
+}
+
+/// The effect's scene, evaluated once per project revision.
+///
+/// The outliner, the properties and the picking used to run `studio.scene` up to four times a
+/// frame, and each run flattened every parameter and parsed the whole scene. They now share one
+/// result. A command bumps the session revision, so the next call evaluates the new scene.
+fn scene_info(app: &mut EffectcraftApp, ctx: &egui::Context, st: &StudioState) -> Result<serde_json::Value, String> {
+    let key = (app.session.revision, st.layer, st.effect);
+    if let Some((k, v)) = ctx.data(|d| d.get_temp::<((u64, u64, u64), serde_json::Value)>(scene_cache_id()))
+        && k == key
+    {
+        return Ok(v);
+    }
+    let v = app.session.execute("studio.scene", json!({"layer": st.layer, "effect": st.effect})).map_err(|e| e.to_string())?;
+    ctx.data_mut(|d| d.insert_temp(scene_cache_id(), (key, v.clone())));
+    Ok(v)
 }
 
 fn state_id() -> egui::Id {
@@ -155,7 +178,7 @@ fn preview(
     h: u32,
     aa: u32,
     fast_shading: bool,
-) -> Option<(egui::TextureHandle, Vec<u32>)> {
+) -> Option<(egui::TextureHandle, Vec<u32>, f32)> {
     let mut hs = DefaultHasher::new();
     app.session.revision.hash(&mut hs);
     st.layer.hash(&mut hs);
@@ -177,7 +200,7 @@ fn preview(
     if let Some(c) = ctx.data(|d| d.get_temp::<CachedPreview>(preview_id()))
         && c.key == key
     {
-        return Some((c.tex, c.ids));
+        return Some((c.tex, c.ids, c.ms));
     }
     let req = effectcraft_engine::commands::studio::PreviewRequest {
         layer: st.layer,
@@ -194,11 +217,21 @@ fn preview(
         grid: st.grid,
         fast_shading,
     };
+    let started = std::time::Instant::now();
     let (bytes, ids) = effectcraft_engine::commands::studio::preview(&app.session, &req)?;
     let img = egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &bytes);
-    let tex = ctx.load_texture("studio-preview", img, TextureOptions::LINEAR);
-    ctx.data_mut(|d| d.insert_temp(preview_id(), CachedPreview { key, tex: tex.clone(), ids: ids.clone() }));
-    Some((tex, ids))
+    // Upload into the texture the panel already holds: `load_texture` would create a new GPU
+    // texture (and free the old one) every time the camera or the scene changes.
+    let tex = match ctx.data(|d| d.get_temp::<CachedPreview>(preview_id())) {
+        Some(c) => {
+            c.tex.set(img, TextureOptions::LINEAR);
+            c.tex
+        }
+        None => ctx.load_texture("studio-preview", img, TextureOptions::LINEAR),
+    };
+    let ms = started.elapsed().as_secs_f64() as f32 * 1000.0;
+    ctx.data_mut(|d| d.insert_temp(preview_id(), CachedPreview { key, tex: tex.clone(), ids: ids.clone(), ms }));
+    Some((tex, ids, ms))
 }
 
 /// Draw the editor window (called every frame by the app; does nothing when it is closed).
@@ -220,16 +253,19 @@ pub fn show(app: &mut EffectcraftApp, ctx: &egui::Context) {
         .show(ctx, |ui| {
             done = toolbar(app, ctx, ui, &mut st);
             ui.separator();
+            // One scene evaluation per frame, shared by the outliner, the viewport and the
+            // properties: it is the same scene, and evaluating it three times cost a frame.
+            let scene = scene_info(app, ctx, &st);
             ui.horizontal_top(|ui| {
-                outliner(app, ctx, ui, &t, &mut st);
+                outliner(app, ctx, ui, &t, &mut st, &scene);
                 ui.separator();
                 let avail = ui.available_size();
                 let outliner_w = 200.0_f32;
                 let right_w = 268.0_f32.min(avail.x * 0.34);
                 let view_w = (avail.x - outliner_w - right_w - 24.0).max(160.0);
-                viewport(app, ctx, ui, &t, &mut st, vec2(view_w, (avail.y - 34.0).max(120.0)));
+                viewport(app, ctx, ui, &t, &mut st, vec2(view_w, (avail.y - 34.0).max(120.0)), &scene);
                 ui.separator();
-                properties(app, ctx, ui, &t, &mut st, right_w);
+                properties(app, ctx, ui, &t, &mut st, right_w, &scene);
             });
             ui.separator();
             ui.label(
@@ -266,6 +302,9 @@ fn toolbar(app: &mut EffectcraftApp, ctx: &egui::Context, ui: &mut egui::Ui, st:
                         && uid != 0
                     {
                         st.selection = vec![uid];
+                        if let Some(name) = v.get("name").and_then(serde_json::Value::as_str) {
+                            app.ui.status = format!("{name} added to the scene.");
+                        }
                     }
                 }
                 Err(e) => app.ui.status = e,
@@ -305,11 +344,11 @@ fn toolbar(app: &mut EffectcraftApp, ctx: &egui::Context, ui: &mut egui::Ui, st:
     done
 }
 
-fn outliner(app: &mut EffectcraftApp, ctx: &egui::Context, ui: &mut egui::Ui, t: &Tokens, st: &mut StudioState) {
-    let info = match app.session.execute("studio.scene", json!({"layer": st.layer, "effect": st.effect})) {
-        Ok(v) => v,
+fn outliner(app: &mut EffectcraftApp, ctx: &egui::Context, ui: &mut egui::Ui, t: &Tokens, st: &mut StudioState, scene: &Result<serde_json::Value, String>) {
+    let info = match scene {
+        Ok(v) => v.clone(),
         Err(e) => {
-            ui.label(egui::RichText::new(e.to_string()).color(t.warning));
+            ui.label(egui::RichText::new(e.as_str()).color(t.warning));
             return;
         }
     };
@@ -371,7 +410,15 @@ fn outliner(app: &mut EffectcraftApp, ctx: &egui::Context, ui: &mut egui::Ui, t:
 
 /// The 3D viewport: the preview image, click to select, drag to move (Move), turn (Rotate) or
 /// resize (Scale) the selected objects; right-drag orbits, middle-drag pans, the wheel zooms.
-fn viewport(app: &mut EffectcraftApp, ctx: &egui::Context, ui: &mut egui::Ui, t: &Tokens, st: &mut StudioState, size: egui::Vec2) {
+fn viewport(
+    app: &mut EffectcraftApp,
+    ctx: &egui::Context,
+    ui: &mut egui::Ui,
+    t: &Tokens,
+    st: &mut StudioState,
+    size: egui::Vec2,
+    scene: &Result<serde_json::Value, String>,
+) {
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click_and_drag());
     ui.painter().rect_filled(rect, 2.0, Color32::from_rgb(0x20, 0x20, 0x22));
     let scroll = if resp.hovered() { ui.input(|i| i.smooth_scroll_delta.y) } else { 0.0 };
@@ -381,7 +428,7 @@ fn viewport(app: &mut EffectcraftApp, ctx: &egui::Context, ui: &mut egui::Ui, t:
     let w = (rect.width().max(16.0) as u32).min(960);
     let h = (rect.height().max(16.0) as u32).min(720);
     let aa = 1;
-    let Some((tex, ids)) = preview(app, ctx, st, w, h, aa, interacting) else {
+    let Some((tex, ids, ms)) = preview(app, ctx, st, w, h, aa, interacting) else {
         ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, tr("Nothing to preview"), Tokens::ui(12.0), t.text_dim);
         return;
     };
@@ -390,10 +437,24 @@ fn viewport(app: &mut EffectcraftApp, ctx: &egui::Context, ui: &mut egui::Ui, t:
     ui.painter().text(
         img_rect.left_bottom() - vec2(0.0, 12.0),
         egui::Align2::LEFT_BOTTOM,
-        format!("{w} × {h}  ·  {}", if st.comp_camera { tr("Composition Camera") } else { tr("Editor Camera") }),
+        format!("{w} × {h}  ·  {}  ·  {ms:.1} ms", if st.comp_camera { tr("Composition Camera") } else { tr("Editor Camera") }),
         Tokens::ui(10.0),
         t.text_dim,
     );
+    // Diagnostics while the pointer is over the viewport: where the last preview's time went.
+    if resp.hovered() {
+        let s = effectcraft_engine::effects::studio::perf::last();
+        ui.painter().text(
+            img_rect.left_bottom() - vec2(0.0, 2.0),
+            egui::Align2::LEFT_BOTTOM,
+            format!(
+                "scene {:.1} · camera {:.1} · setup {:.1} · raster {:.1} · grid {:.1} · resolve {:.1} ms · {} tri · {} obj",
+                s.eval_us, s.camera_us, s.setup_us, s.raster_us, s.grid_us, s.resolve_us, s.triangles, s.objects
+            ),
+            Tokens::ui(9.0),
+            t.text_dim,
+        );
+    }
     // Picking.
     let pick_at = |p: egui::Pos2| -> Option<u64> {
         let x = ((p.x - img_rect.min.x) / img_rect.width() * w as f32).floor();
@@ -437,14 +498,7 @@ fn viewport(app: &mut EffectcraftApp, ctx: &egui::Context, ui: &mut egui::Ui, t:
             Some(id) => {
                 let add = ui.input(|i| i.modifiers.command || i.modifiers.shift);
                 // The preview's ids are 1-based indices into the scene's objects.
-                if let Ok(scene) = app.session.execute("studio.scene", json!({"layer": st.layer, "effect": st.effect}))
-                    && let Some(uid) = scene
-                        .get("objects")
-                        .and_then(|v| v.as_array())
-                        .and_then(|a| a.get(id as usize - 1))
-                        .and_then(|o| o.get("object"))
-                        .and_then(serde_json::Value::as_u64)
-                {
+                if let Some(uid) = scene.as_ref().ok().and_then(|s| s.get("objects")?.as_array()?.get(id as usize - 1)?.get("object")?.as_u64()) {
                     if add {
                         if let Some(i) = st.selection.iter().position(|u| *u == uid) {
                             st.selection.remove(i);
@@ -469,10 +523,10 @@ fn viewport(app: &mut EffectcraftApp, ctx: &egui::Context, ui: &mut egui::Ui, t:
             resp.interact_pointer_pos()
                 .and_then(|p| pick_at(p))
                 .map(|id| {
-                    app.session
-                        .execute("studio.scene", json!({"layer": st.layer, "effect": st.effect}))
+                    scene
+                        .as_ref()
                         .ok()
-                        .and_then(|scene| scene.get("objects")?.as_array()?.get(id as usize - 1)?.get("object")?.as_u64())
+                        .and_then(|s| s.get("objects")?.as_array()?.get(id as usize - 1)?.get("object")?.as_u64())
                         .map(|uid| st.selection.contains(&uid))
                         .unwrap_or(false)
                 })
@@ -497,10 +551,9 @@ fn viewport(app: &mut EffectcraftApp, ctx: &egui::Context, ui: &mut egui::Ui, t:
                 let forward = [st.pitch.to_radians().cos() * sy, -st.pitch.to_radians().sin(), st.pitch.to_radians().cos() * cy];
                 let wpp = world_per_pixel(st.distance, rect.height());
                 let shift = ui.input(|i| i.modifiers.shift);
-                let scene = app.session.execute("studio.scene", json!({"layer": st.layer, "effect": st.effect})).ok();
+                let scene = scene.as_ref().ok();
                 for uid in st.selection.clone() {
                     let Some(o) = scene
-                        .as_ref()
                         .and_then(|s| s.get("objects"))
                         .and_then(|v| v.as_array())
                         .and_then(|a| a.iter().find(|o| o.get("object").and_then(serde_json::Value::as_u64) == Some(uid)))
@@ -593,11 +646,19 @@ fn viewport(app: &mut EffectcraftApp, ctx: &egui::Context, ui: &mut egui::Ui, t:
     }
 }
 
-fn properties(app: &mut EffectcraftApp, ctx: &egui::Context, ui: &mut egui::Ui, t: &Tokens, st: &mut StudioState, width: f32) {
-    let info = match app.session.execute("studio.scene", json!({"layer": st.layer, "effect": st.effect})) {
-        Ok(v) => v,
+fn properties(
+    app: &mut EffectcraftApp,
+    ctx: &egui::Context,
+    ui: &mut egui::Ui,
+    t: &Tokens,
+    st: &mut StudioState,
+    width: f32,
+    scene: &Result<serde_json::Value, String>,
+) {
+    let info = match scene {
+        Ok(v) => v.clone(),
         Err(e) => {
-            ui.label(egui::RichText::new(e.to_string()).color(t.warning));
+            ui.label(egui::RichText::new(e.as_str()).color(t.warning));
             return;
         }
     };
