@@ -735,7 +735,13 @@ fn viewport(
                 painter.text(end + vec2(8.0, -8.0), egui::Align2::LEFT_BOTTOM, axis_label(i), Tokens::ui(10.0), gizmo_color(i));
             }
         }
-        painter.circle_filled(g.centre, 2.5, Color32::WHITE);
+        if st.mode == 2 {
+            let hot = gizmo_drag.is_some_and(|d| d.axis == 3);
+            painter.circle_filled(g.centre, if hot { 8.0 } else { 6.0 }, Color32::from_rgb(0xf0, 0xd0, 0x60));
+            painter.circle_stroke(g.centre, if hot { 8.0 } else { 6.0 }, egui::Stroke::new(1.5, Color32::WHITE));
+        } else {
+            painter.circle_filled(g.centre, 2.5, Color32::WHITE);
+        }
     }
 }
 
@@ -801,8 +807,13 @@ impl Gizmo {
         Some(self.centre + dir * GIZMO_ARM)
     }
 
-    /// Which handle is under `p` for `mode` (0 Move, 1 Rotate, 2 Scale).
+    /// Which handle is under `p` for `mode` (0 Move, 1 Rotate, 2 Scale). In Scale mode a handle
+    /// at the gizmo's centre performs uniform scaling (axis index 3).
     fn hit(&self, p: egui::Pos2, mode: u32) -> Option<usize> {
+        // Uniform-scale centre handle (Scale mode only).
+        if mode == 2 && (p - self.centre).length() <= GIZMO_HIT + 2.0 {
+            return Some(3);
+        }
         let mut best: Option<(usize, f32)> = None;
         for i in 0..3 {
             let d = if mode == 1 {
@@ -913,13 +924,23 @@ fn gizmo_transform(
             r[drag.axis] += d.to_degrees() * if drag.axis == 1 { -1.0 } else { 1.0 };
             run(app, ctx, "studio.setObject", json!({"layer": st.layer, "effect": st.effect, "object": g.uid, "rotation": r, "merge": merge}));
         }
-        // Scale: drag out along the axis to grow, in along it to shrink.
+        // Scale: drag out along the axis to grow, in along it to shrink. Axis 3 scales X, Y and Z
+        // together (the centre handle), preserving the object's proportions.
         2 => {
-            let Some((dir, _)) = g.axes[drag.axis] else { return };
-            let f = (1.0 + f64::from(delta.x * dir.x + delta.y * dir.y) / 80.0).clamp(0.05, 20.0);
-            let mut s = g.scale;
-            s[drag.axis] = (s[drag.axis] * f).clamp(-100_000.0, 100_000.0);
-            run(app, ctx, "studio.setObject", json!({"layer": st.layer, "effect": st.effect, "object": g.uid, "scale": s, "merge": merge}));
+            if drag.axis == 3 {
+                let f = (1.0 + f64::from(-delta.y) / 80.0).clamp(0.05, 20.0);
+                let mut s = g.scale;
+                for k in 0..3 {
+                    s[k] = (s[k] * f).clamp(-100_000.0, 100_000.0);
+                }
+                run(app, ctx, "studio.setObject", json!({"layer": st.layer, "effect": st.effect, "object": g.uid, "scale": s, "merge": merge}));
+            } else {
+                let Some((dir, _)) = g.axes[drag.axis] else { return };
+                let f = (1.0 + f64::from(delta.x * dir.x + delta.y * dir.y) / 80.0).clamp(0.05, 20.0);
+                let mut s = g.scale;
+                s[drag.axis] = (s[drag.axis] * f).clamp(-100_000.0, 100_000.0);
+                run(app, ctx, "studio.setObject", json!({"layer": st.layer, "effect": st.effect, "object": g.uid, "scale": s, "merge": merge}));
+            }
         }
         // Move: the pointer's travel along the axis, in scene pixels.
         _ => {

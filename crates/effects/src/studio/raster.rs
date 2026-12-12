@@ -221,9 +221,9 @@ pub fn render(scene: &Scene, camera: &Camera, screen: &Screen, w: u32, h: u32, o
     buf.ids[..pixels].fill(0);
     let sample_count = pixels * samples;
     if buf.depth.len() < sample_count {
-        buf.depth.resize(sample_count, f32::INFINITY);
+        buf.depth.resize(sample_count, 0.0);
     }
-    buf.depth[..sample_count].fill(f32::INFINITY);
+    buf.depth[..sample_count].fill(0.0);
     // Every object's vertices in scene space, in draw order.
     let mut verts: Vec<Vertex> = vec![];
     let mut draw: Vec<Draw> = vec![];
